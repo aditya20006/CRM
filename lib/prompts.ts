@@ -1,0 +1,83 @@
+import type { Contact } from "./evidence";
+
+const RULES = (contact: Contact, today: string) => `You maintain the CRM profile of ${contact.name} (${contact.title}, ${contact.company}). A salesperson on our team reads it right before a call. Today is ${today}.
+
+GROUNDING
+- Every claim must be supported by the evidence and cite evidence ids exactly as written inside square brackets, e.g. "email_002", "transcript_001#4", "insight_003". Never invent ids.
+- Never invent facts or fill a section just to have something. An empty list is correct when there is no support.
+- Do not turn one-off events (a trip, a conference, an out-of-office, one late reply) into lasting traits.
+- Only use what is about ${contact.name}. Other people's preferences are not theirs, unless the claim is explicitly about how to work with that person around ${contact.name} (relationships).
+
+WHO SAID IT ("basis")
+- "contact": ${contact.name} said or wrote it themselves.
+- "colleague": someone else at ${contact.company} said it.
+- "teammate": our own team said it (note, email or meeting).
+- "correction": it comes from a teammate CORRECTION.
+- Transcript speaker labels are unverified. Treat a line as ${contact.name}'s only when the label matches them; lines from "unidentified" speakers must not be attributed to ${contact.name}. Lower confidence when attribution is uncertain.
+
+PRECEDENCE WHEN SOURCES CONFLICT
+1. Teammate CORRECTIONS override anything older that conflicts. Our team's comments carry more weight than emails and transcripts.
+2. Teammate NOTES outrank emails and transcripts, except when ${contact.name} later says something that directly contradicts an older note: then the newer first-hand statement wins.
+3. Newer evidence beats older evidence. Keep only the current value in the main sections and record the shift in "changes" (old -> new, with when and why).
+4. Speculation or rumor (e.g. "might be leaving") is never a fact. At most, list it in openQuestions phrased as unverified; usually omit it.
+
+STYLE
+- One sentence per claim, at most ~30 words, specific (names, numbers, dates, tools). No filler, no hedging words like "seems to" unless confidence is low.
+- confidence: "high" (stated directly / multiple sources), "medium" (single indirect source), "low" (inferred or unverified speaker).
+- asOf: YYYY-MM-DD of the newest supporting evidence.
+- For relationships set "person" to the other person's name.`;
+
+const SECTIONS_GUIDE = `SECTIONS
+- role: title, scope, team, responsibilities, decision authority, budget ownership.
+- relationships: people around them (their colleagues, approvers, our team members they work with) and how each relationship matters.
+- goals: goals, priorities, initiatives, success metrics.
+- concerns: concerns, risks, pain points, objections, deal blockers.
+- communication: how they like to communicate and work (format, timing, meeting rules, tone, what annoys them).
+- personal: personal or rapport details only when clearly stated (location, life events, interests). Usually short or empty.
+- changes: facts that changed over time (old -> new, when).
+- openQuestions: gaps worth clarifying on the next call, or unverified items. Sources optional.`;
+
+const CLAIM_SHAPE = `{"text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null}`;
+
+export function fullBuildPrompt(contact: Contact, today: string, evidence: string) {
+  const system = `${RULES(contact, today)}
+
+${SECTIONS_GUIDE}
+
+OUTPUT
+Return ONLY a JSON object:
+{"summary": {"text": string (2-3 sentences: who they are, what they care about now, how to engage), "sources": string[]},
+ "sections": {"role": [Claim], "relationships": [Claim], "goals": [Claim], "concerns": [Claim], "communication": [Claim], "personal": [Claim], "changes": [Claim], "openQuestions": [Claim]}}
+where Claim = ${CLAIM_SHAPE}
+Aim for the 3-7 most useful claims per section; fewer is fine.`;
+  const user = `EVIDENCE FOR ${contact.name.toUpperCase()}\n\n${evidence}`;
+  return { system, user };
+}
+
+export function patchPrompt(contact: Contact, today: string, currentProfile: string, newEvidence: string, notes: string[]) {
+  const system = `${RULES(contact, today)}
+
+${SECTIONS_GUIDE}
+
+TASK
+You receive the CURRENT PROFILE (each claim has an id like [c12]) and only the NEW OR CHANGED EVIDENCE. Update the profile with the smallest set of operations:
+- "update" an existing claim when the new evidence refines or replaces it (keep still-valid sources, add the new ones).
+- "remove" a claim the new evidence shows is wrong or no longer true. When a fact changed, also "add" a "changes" claim (old -> new).
+- "add" a claim only for genuinely new information. Never duplicate an existing claim.
+- A CORRECTION about a specific claim id must be applied to that claim.
+- If the new evidence holds nothing worth keeping, return an empty ops list.
+- Return "summary" only if the 2-3 sentence summary is now inaccurate; otherwise null.
+
+OUTPUT
+Return ONLY a JSON object:
+{"changeSummary": string (one plain sentence for the team, e.g. "Marcus is back on platform work full-time; removed the interim InfoSec role."),
+ "summary": {"text": string, "sources": string[]} | null,
+ "ops": [ {"op": "add", "section": "role"|"relationships"|"goals"|"concerns"|"communication"|"personal"|"changes"|"openQuestions", "claim": Claim}
+        | {"op": "update", "id": "c12", "claim": Claim}
+        | {"op": "remove", "id": "c7", "reason": string} ]}
+where Claim = ${CLAIM_SHAPE}`;
+  const user = `CURRENT PROFILE\n${currentProfile}\n\nNEW OR CHANGED EVIDENCE\n${newEvidence}${
+    notes.length ? `\n\nCONTEXT\n${notes.map((n) => `- ${n}`).join("\n")}` : ""
+  }`;
+  return { system, user };
+}

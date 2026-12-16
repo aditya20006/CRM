@@ -1,0 +1,326 @@
+"use client";
+
+import clsx from "clsx";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+import useSWR, { useSWRConfig } from "swr";
+import { useTheme } from "next-themes";
+import { CircleAlert, Inbox, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { ViewerContext, fetcher, setRequestViewer, useViewer } from "@/lib/client";
+import { Avatar, Spinner } from "./ui";
+import { ToastProvider } from "./toast";
+import { ProfileView } from "./profile-view";
+import { SidePanel, type PanelTab } from "./side-panel";
+import { IncomingDialog, LogActivityDialog, ResetDialog } from "./dialogs";
+import type { ContactListItem, ContactState, User } from "./types";
+
+export function Workspace({ contactId }: { contactId: string }) {
+  const [viewerId, setViewerIdState] = useState("user_priya");
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("viewer");
+    if (saved) setViewerIdState(saved);
+    setRequestViewer(saved || "user_priya");
+    setHydrated(true);
+  }, []);
+
+  const setViewerId = useCallback((id: string) => {
+    localStorage.setItem("viewer", id);
+    setRequestViewer(id);
+    setViewerIdState(id);
+  }, []);
+
+  return (
+    <ViewerContext.Provider value={{ viewerId, setViewerId }}>
+      <ToastProvider>{hydrated ? <Shell contactId={contactId} /> : null}</ToastProvider>
+    </ViewerContext.Provider>
+  );
+}
+
+function Shell({ contactId }: { contactId: string }) {
+  const router = useRouter();
+  const { mutate: globalMutate } = useSWRConfig();
+  const [tab, setTab] = useState<PanelTab>("activity");
+  const [sourceRef, setSourceRef] = useState<string | null>(null);
+  const [logOpen, setLogOpen] = useState(false);
+  const [incomingOpen, setIncomingOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+
+  const { data: boot, mutate: mutateBoot } = useSWR<{ users: User[]; contacts: ContactListItem[] }>(
+    "/api/bootstrap",
+    fetcher,
+    { refreshInterval: (d) => (d?.contacts.some((c) => c.locked || c.queued > 0) ? 2500 : 20000) },
+  );
+  const { data: state, error, mutate } = useSWR<ContactState>(`/api/contacts/${contactId}`, fetcher, {
+    refreshInterval: (d) => (!d || d.status.working || d.status.pending > 0 ? 1500 : 15000),
+  });
+  const { data: incoming, mutate: mutateIncoming } = useSWR<{ events: { appliedAt: string | null }[] }>(
+    "/api/live-events",
+    fetcher,
+  );
+  const unsynced = incoming?.events.filter((e) => !e.appliedAt).length ?? 0;
+
+  useEffect(() => {
+    setSourceRef(null);
+    setTab((t) => (t === "source" ? "activity" : t));
+  }, [contactId]);
+
+  const refreshAll = useCallback(() => {
+    mutate();
+    mutateBoot();
+    globalMutate((key) => typeof key === "string" && key.startsWith(`/api/contacts/${contactId}/`));
+  }, [mutate, mutateBoot, globalMutate, contactId]);
+
+  const selectRef = (ref: string) => {
+    setSourceRef(ref);
+    setTab("source");
+  };
+
+  const working = Boolean(state && (state.status.working || state.status.pending > 0));
+
+  return (
+    <div className="flex h-dvh overflow-hidden">
+      <Sidebar
+        contacts={boot?.contacts ?? []}
+        users={boot?.users ?? []}
+        activeId={contactId}
+        unsynced={unsynced}
+        onOpenIncoming={() => setIncomingOpen(true)}
+        onReset={() => setResetOpen(true)}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col xl:flex-row">
+        <main className="scroll-thin min-w-0 flex-1 overflow-y-auto">
+          <MobileContactBar contacts={boot?.contacts ?? []} activeId={contactId} onPick={(id) => router.push(`/contacts/${id}`)} />
+          {error ? (
+            <div className="p-10 text-[13px] text-danger">{error.message}</div>
+          ) : !state ? (
+            <div className="flex items-center gap-2 p-10 text-[13px] text-muted">
+              <Spinner className="size-4" /> Loading
+            </div>
+          ) : (
+            <ProfileView
+              state={state}
+              selectedRef={tab === "source" ? sourceRef : null}
+              onSelectRef={selectRef}
+              onLogActivity={() => setLogOpen(true)}
+              onShowActivity={() => setTab("activity")}
+              onChanged={refreshAll}
+            />
+          )}
+        </main>
+        <aside className="h-[60vh] shrink-0 border-t border-border bg-surface xl:h-auto xl:w-[380px] xl:border-l xl:border-t-0">
+          <SidePanel
+            contactId={contactId}
+            tab={tab}
+            setTab={setTab}
+            sourceRef={sourceRef}
+            onCloseSource={() => {
+              setSourceRef(null);
+              setTab("activity");
+            }}
+            working={working}
+            onChanged={refreshAll}
+          />
+        </aside>
+      </div>
+
+      {state && (
+        <LogActivityDialog open={logOpen} onClose={() => setLogOpen(false)} contact={state.contact} onLogged={refreshAll} />
+      )}
+      <IncomingDialog
+        open={incomingOpen}
+        onClose={() => setIncomingOpen(false)}
+        onApplied={() => {
+          mutateIncoming();
+          refreshAll();
+          globalMutate((key) => typeof key === "string" && key.startsWith("/api/contacts/"));
+        }}
+      />
+      <ResetDialog
+        open={resetOpen}
+        onClose={() => setResetOpen(false)}
+        onReset={() => {
+          mutateIncoming();
+          globalMutate(() => true);
+        }}
+      />
+    </div>
+  );
+}
+
+function Sidebar({
+  contacts,
+  users,
+  activeId,
+  unsynced,
+  onOpenIncoming,
+  onReset,
+}: {
+  contacts: ContactListItem[];
+  users: User[];
+  activeId: string;
+  unsynced: number;
+  onOpenIncoming: () => void;
+  onReset: () => void;
+}) {
+  return (
+    <nav aria-label="Workspace" className="hidden w-60 shrink-0 flex-col border-r border-border bg-surface md:flex">
+      <div className="flex h-12 items-center gap-2.5 border-b border-border px-4">
+        <span className="flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-bold text-primary-fg">V</span>
+        <span className="text-[14px] font-semibold text-text">Veloce</span>
+      </div>
+
+      <div className="scroll-thin flex-1 overflow-y-auto px-2 py-3">
+        <p className="px-2 pb-1.5 text-[12px] font-medium text-subtle">Contacts</p>
+        <ul className="space-y-0.5">
+          {contacts.map((c) => {
+            const active = c.id === activeId;
+            const busy = c.locked || c.queued > 0;
+            return (
+              <li key={c.id}>
+                <Link
+                  href={`/contacts/${c.id}`}
+                  aria-current={active ? "page" : undefined}
+                  className={clsx(
+                    "flex items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors",
+                    active ? "bg-surface-2" : "hover:bg-surface-2/70",
+                  )}
+                >
+                  <Avatar name={c.name} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[13px] font-medium text-text">{c.name}</span>
+                    <span className="block truncate text-[12px] text-subtle">{c.company}</span>
+                  </span>
+                  {busy ? (
+                    <Spinner className="size-3 text-muted" />
+                  ) : c.last_error ? (
+                    <CircleAlert className="size-3.5 text-danger" aria-label="Last update failed" />
+                  ) : null}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+
+        <button
+          onClick={onOpenIncoming}
+          className="mt-4 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[13px] font-medium text-muted transition-colors hover:bg-surface-2/70 hover:text-text"
+        >
+          <Inbox className="size-4" />
+          <span className="flex-1">Incoming activity</span>
+          {unsynced > 0 && (
+            <span className="rounded-full bg-surface-2 px-1.5 text-[11px] font-semibold text-text ring-1 ring-border">{unsynced}</span>
+          )}
+        </button>
+      </div>
+
+      <div className="space-y-3 border-t border-border p-3">
+        <ViewerSelect users={users} />
+        <div className="flex items-center justify-between">
+          <ThemeToggle />
+          <button
+            onClick={onReset}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-surface-2 hover:text-text"
+          >
+            <RotateCcw className="size-3.5" />
+            Reset
+          </button>
+        </div>
+      </div>
+    </nav>
+  );
+}
+
+function ViewerSelect({ users }: { users: User[] }) {
+  const { viewerId, setViewerId } = useViewer();
+  const { mutate } = useSWRConfig();
+  const me = users.find((u) => u.id === viewerId);
+  return (
+    <div>
+      <label htmlFor="viewer" className="mb-1 block text-[12px] text-subtle">
+        Signed in as
+      </label>
+      <div className="relative">
+        <select
+          id="viewer"
+          value={viewerId}
+          onChange={(e) => {
+            setViewerId(e.target.value);
+            mutate(() => true);
+          }}
+          className="h-9 w-full appearance-none rounded-md border border-border bg-surface pl-2.5 pr-8 text-[13px] font-medium text-text hover:bg-surface-2 focus:outline-none focus:ring-2 focus:ring-ring/30"
+        >
+          {users.map((u) => (
+            <option key={u.id} value={u.id}>
+              {u.name}
+            </option>
+          ))}
+        </select>
+        <svg className="pointer-events-none absolute right-2.5 top-3 size-3 text-subtle" viewBox="0 0 12 12" aria-hidden>
+          <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinecap="round" />
+        </svg>
+      </div>
+      {me && <p className="mt-1 truncate text-[12px] text-subtle">{me.role}</p>}
+    </div>
+  );
+}
+
+function ThemeToggle() {
+  const { theme, setTheme } = useTheme();
+  const options = [
+    { value: "light", label: "Light theme", Icon: Sun },
+    { value: "dark", label: "Dark theme", Icon: Moon },
+    { value: "system", label: "System theme", Icon: Monitor },
+  ];
+  return (
+    <div role="radiogroup" aria-label="Theme" className="flex rounded-md border border-border p-0.5">
+      {options.map(({ value, label, Icon }) => (
+        <button
+          key={value}
+          role="radio"
+          aria-checked={theme === value}
+          aria-label={label}
+          title={label}
+          onClick={() => setTheme(value)}
+          className={clsx(
+            "flex size-6 items-center justify-center rounded transition-colors",
+            theme === value ? "bg-surface-2 text-text" : "text-subtle hover:text-text",
+          )}
+        >
+          <Icon className="size-3.5" />
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function MobileContactBar({
+  contacts,
+  activeId,
+  onPick,
+}: {
+  contacts: ContactListItem[];
+  activeId: string;
+  onPick: (id: string) => void;
+}) {
+  return (
+    <div className="flex items-center gap-2 border-b border-border bg-surface px-4 py-2 md:hidden">
+      <span className="flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-bold text-primary-fg">V</span>
+      <select
+        aria-label="Contact"
+        value={activeId}
+        onChange={(e) => onPick(e.target.value)}
+        className="h-8 flex-1 rounded-md border border-border bg-surface px-2 text-[13px] text-text"
+      >
+        {contacts.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.name} · {c.company}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}

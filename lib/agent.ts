@@ -1,0 +1,502 @@
+import { randomUUID } from "node:crypto";
+import { q, q1, type Row } from "./db";
+import { buildEvidence, getContact, validRefs, type Contact } from "./evidence";
+import { completeJson, llmConfigured } from "./llm";
+import { fullBuildPrompt, patchPrompt } from "./prompts";
+import { NOISE_LABEL } from "./clean";
+import {
+  LlmClaimSchema,
+  LlmFullSchema,
+  LlmOpSchema,
+  LlmPatchSchema,
+  SECTION_KEYS,
+  type Claim,
+  type Profile,
+  type SectionKey,
+  type VersionDiff,
+} from "./types";
+
+const LOCK_SECONDS = 240;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const today = () => new Date().toISOString().slice(0, 10);
+
+/* ------------------------------------------------------------------ */
+/* Locking: one writer per contact, safe across serverless instances.  */
+/* ------------------------------------------------------------------ */
+
+async function acquireLock(contactId: string, token: string) {
+  return q1(
+    `UPDATE profiles SET lock_token = $2, lock_until = now() + ($3 || ' seconds')::interval
+     WHERE contact_id = $1 AND (lock_until IS NULL OR lock_until < now())
+     RETURNING contact_id`,
+    [contactId, token, String(LOCK_SECONDS)],
+  );
+}
+
+async function extendLock(contactId: string, token: string) {
+  await q(
+    `UPDATE profiles SET lock_until = now() + ($3 || ' seconds')::interval WHERE contact_id = $1 AND lock_token = $2`,
+    [contactId, token, String(LOCK_SECONDS)],
+  );
+}
+
+async function releaseLock(contactId: string, token: string) {
+  await q(`UPDATE profiles SET lock_token = NULL, lock_until = NULL WHERE contact_id = $1 AND lock_token = $2`, [
+    contactId,
+    token,
+  ]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Change queue                                                        */
+/* ------------------------------------------------------------------ */
+
+export async function enqueueChange(
+  contactId: string,
+  kind: string,
+  refId: string | null,
+  label: string,
+  payload: Record<string, unknown> = {},
+) {
+  await q(`INSERT INTO changes (contact_id, kind, ref_id, label, payload) VALUES ($1, $2, $3, $4, $5)`, [
+    contactId,
+    kind,
+    refId,
+    label,
+    JSON.stringify(payload),
+  ]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function emptyProfile(): Profile {
+  return {
+    summary: { text: "", sources: [], updatedIn: 0 },
+    sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, []])) as unknown as Record<SectionKey, Claim[]>,
+    nextId: 1,
+  };
+}
+
+function toClaim(raw: unknown, valid: Set<string>, section: SectionKey, id: string, version: number): Claim | null {
+  const parsed = LlmClaimSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const c = parsed.data;
+  const sources = [...new Set(c.sources.filter((s) => valid.has(s)))];
+  // Grounding gate: every claim except open questions must cite real evidence.
+  if (!sources.length && section !== "openQuestions") return null;
+  return {
+    id,
+    text: c.text.trim(),
+    sources,
+    basis: c.basis,
+    confidence: c.confidence,
+    asOf: c.asOf && /^\d{4}-\d{2}-\d{2}/.test(c.asOf) ? c.asOf.slice(0, 10) : null,
+    person: section === "relationships" ? (c.person ?? null) : null,
+    updatedIn: version,
+  };
+}
+
+function renderProfileForPatch(p: Profile) {
+  const lines = [`SUMMARY: ${p.summary.text} (sources: ${p.summary.sources.join(", ") || "none"})`];
+  for (const key of SECTION_KEYS) {
+    lines.push(`## ${key}`);
+    if (!p.sections[key].length) lines.push("(empty)");
+    for (const c of p.sections[key]) {
+      lines.push(
+        `[${c.id}] ${c.person ? `${c.person}: ` : ""}${c.text} (basis=${c.basis}; asOf=${c.asOf ?? "?"}; sources: ${c.sources.join(", ") || "none"})`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+function findClaim(p: Profile, id: string): { section: SectionKey; index: number } | null {
+  for (const key of SECTION_KEYS) {
+    const index = p.sections[key].findIndex((c) => c.id === id);
+    if (index !== -1) return { section: key, index };
+  }
+  return null;
+}
+
+const emptyDiff = (): VersionDiff => ({ added: [], updated: [], removed: [], summaryChanged: false });
+const diffSize = (d: VersionDiff) => d.added.length + d.updated.length + d.removed.length + (d.summaryChanged ? 1 : 0);
+
+async function saveVersion(args: {
+  contactId: string;
+  token: string;
+  profile: Profile;
+  version: number;
+  summary: string;
+  diff: VersionDiff | null;
+  changes: Row[];
+  mode: "build" | "update" | "rules";
+  model: string | null;
+  tokensIn: number;
+  tokensOut: number;
+  durationMs: number;
+}) {
+  const updated = await q1(
+    `UPDATE profiles SET data = $2, version = $3, updated_at = now(), last_error = NULL, last_error_at = NULL
+     WHERE contact_id = $1 AND lock_token = $4 RETURNING version`,
+    [args.contactId, JSON.stringify(args.profile), args.version, args.token],
+  );
+  if (!updated) throw new Error("Lost the profile lock while saving; the update will be retried.");
+  await q(
+    `INSERT INTO profile_versions (contact_id, version, data, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      args.contactId,
+      args.version,
+      JSON.stringify(args.profile),
+      args.summary,
+      JSON.stringify(args.diff),
+      JSON.stringify(args.changes.map((c) => ({ id: c.id, kind: c.kind, label: c.label }))),
+      args.mode,
+      args.tokensIn,
+      args.tokensOut,
+      args.model,
+      args.durationMs,
+    ],
+  );
+}
+
+async function markChanges(ids: number[], status: string, detail: string | null, version: number | null) {
+  if (!ids.length) return;
+  await q(`UPDATE changes SET status = $2, detail = $3, version = $4, processed_at = now() WHERE id = ANY($1)`, [
+    ids,
+    status,
+    detail,
+    version,
+  ]);
+}
+
+/* ------------------------------------------------------------------ */
+/* Full build: one LLM call over the cleaned, de-duplicated history.   */
+/* ------------------------------------------------------------------ */
+
+async function fullBuild(contact: Contact, token: string, currentVersion: number, changes: Row[]) {
+  const started = Date.now();
+  const evidence = await buildEvidence(contact);
+  const { system, user } = fullBuildPrompt(contact, today(), evidence.text);
+  await extendLock(contact.id, token);
+  const result = await completeJson(system, user, (v) => LlmFullSchema.parse(v), { maxTokens: 7000 });
+  const version = currentVersion + 1;
+  const profile = emptyProfile();
+  for (const key of SECTION_KEYS) {
+    for (const raw of result.value.sections[key] ?? []) {
+      const claim = toClaim(raw, evidence.refs, key, `c${profile.nextId}`, version);
+      if (claim) {
+        profile.sections[key].push(claim);
+        profile.nextId++;
+      }
+    }
+  }
+  profile.summary = {
+    text: result.value.summary.text.trim(),
+    sources: result.value.summary.sources.filter((s) => evidence.refs.has(s)),
+    updatedIn: version,
+  };
+  const { emails, transcriptLines, notes, skippedEmails } = evidence.counts;
+  const summary = `Built from ${emails} emails, ${transcriptLines} transcript lines and ${notes} notes${
+    skippedEmails ? ` (${skippedEmails} automated emails filtered out)` : ""
+  }.`;
+  await saveVersion({
+    contactId: contact.id,
+    token,
+    profile,
+    version,
+    summary,
+    diff: null,
+    changes,
+    mode: "build",
+    model: result.model,
+    tokensIn: result.tokensIn,
+    tokensOut: result.tokensOut,
+    durationMs: Date.now() - started,
+  });
+  await markChanges(
+    changes.map((c) => c.id),
+    "done",
+    "Included in full rebuild",
+    version,
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Incremental update: rules first, then one small LLM patch call.     */
+/* ------------------------------------------------------------------ */
+
+async function incrementalUpdate(contact: Contact, token: string, row: Row, changes: Row[]) {
+  const started = Date.now();
+  const current = row.data as Profile;
+  const version = row.version + 1;
+  const profile: Profile = structuredClone(current);
+  const diff = emptyDiff();
+
+  const emailIds: string[] = [];
+  const transcriptIds: string[] = [];
+  const insightIds: string[] = [];
+  const deletedIds: string[] = [];
+  const skipped: { id: number; detail: string }[] = [];
+  const llmChanges: Row[] = [];
+  const ruleChanges: Row[] = [];
+  const notes: string[] = [];
+
+  for (const ch of changes) {
+    if (ch.kind === "email_added") {
+      const e = await q1(`SELECT noise FROM emails WHERE id = $1`, [ch.ref_id]);
+      if (!e) skipped.push({ id: ch.id, detail: "Email no longer exists" });
+      else if (e.noise)
+        skipped.push({
+          id: ch.id,
+          detail: `${NOISE_LABEL[e.noise as keyof typeof NOISE_LABEL]}. Filtered without calling the model.`,
+        });
+      else {
+        emailIds.push(ch.ref_id);
+        llmChanges.push(ch);
+      }
+    } else if (ch.kind === "transcript_added") {
+      transcriptIds.push(ch.ref_id);
+      llmChanges.push(ch);
+    } else if (ch.kind === "note_added" || ch.kind === "note_updated") {
+      const n = await q1(`SELECT deleted_at, target_claim_id, text FROM insights WHERE id = $1`, [ch.ref_id]);
+      if (!n || n.deleted_at) {
+        deletedIds.push(ch.ref_id);
+        ruleChanges.push(ch);
+      } else {
+        insightIds.push(ch.ref_id);
+        llmChanges.push(ch);
+        if (ch.kind === "note_updated") {
+          const citing = SECTION_KEYS.flatMap((k) => profile.sections[k]).filter((c) => c.sources.includes(ch.ref_id));
+          if (citing.length)
+            notes.push(
+              `Note ${ch.ref_id} was edited. Claims that cited it: ${citing.map((c) => `[${c.id}]`).join(", ")}. Re-check them against the new text.`,
+            );
+        }
+        if (n.target_claim_id) {
+          const hit = findClaim(profile, n.target_claim_id);
+          if (hit)
+            notes.push(
+              `${ch.ref_id} is a correction of claim [${n.target_claim_id}] ("${profile.sections[hit.section][hit.index].text}"). Apply it to that claim (update or remove), and fix any other claim it contradicts.`,
+            );
+        }
+      }
+    } else if (ch.kind === "note_deleted") {
+      deletedIds.push(ch.ref_id);
+      ruleChanges.push(ch);
+    }
+  }
+
+  // ---- Deterministic: drop citations to deleted notes; drop claims left unsupported.
+  if (deletedIds.length) {
+    const del = new Set(deletedIds);
+    for (const key of SECTION_KEYS) {
+      profile.sections[key] = profile.sections[key].filter((c) => {
+        if (!c.sources.some((s) => del.has(s))) return true;
+        c.sources = c.sources.filter((s) => !del.has(s));
+        if (c.sources.length === 0) {
+          diff.removed.push({ section: key, text: c.text, reason: "Its only source, a teammate note, was deleted." });
+          return false;
+        }
+        c.updatedIn = version;
+        return true;
+      });
+    }
+    profile.summary.sources = profile.summary.sources.filter((s) => !del.has(s));
+  }
+
+  // ---- LLM patch over only the new evidence.
+  let model: string | null = null;
+  let tokensIn = 0;
+  let tokensOut = 0;
+  let changeSummary = "";
+  if (llmChanges.length) {
+    const evidence = await buildEvidence(contact, { emailIds, transcriptIds, insightIds });
+    if (evidence.refs.size) {
+      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile), evidence.text, notes);
+      await extendLock(contact.id, token);
+      const result = await completeJson(system, user, (v) => LlmPatchSchema.parse(v), { maxTokens: 3500 });
+      model = result.model;
+      tokensIn = result.tokensIn;
+      tokensOut = result.tokensOut;
+      changeSummary = result.value.changeSummary.trim();
+      const valid = await validRefs(contact.id);
+
+      for (const rawOp of result.value.ops) {
+        const parsed = LlmOpSchema.safeParse(rawOp);
+        if (!parsed.success) continue;
+        const op = parsed.data;
+        if (op.op === "add") {
+          const claim = toClaim(op.claim, valid, op.section, `c${profile.nextId}`, version);
+          if (!claim) continue;
+          const dupe = profile.sections[op.section].some((c) => c.text.toLowerCase() === claim.text.toLowerCase());
+          if (dupe) continue;
+          profile.sections[op.section].push(claim);
+          profile.nextId++;
+          diff.added.push({ section: op.section, text: claim.text });
+        } else if (op.op === "update") {
+          const hit = findClaim(profile, op.id);
+          if (!hit) continue;
+          const before = profile.sections[hit.section][hit.index];
+          const next = toClaim(
+            { ...op.claim, sources: op.claim.sources.length ? op.claim.sources : before.sources },
+            valid,
+            hit.section,
+            before.id,
+            version,
+          );
+          if (!next) continue;
+          if (!next.sources.length) next.sources = before.sources;
+          if (next.text === before.text && next.sources.join() === before.sources.join()) continue;
+          profile.sections[hit.section][hit.index] = next;
+          diff.updated.push({ section: hit.section, before: before.text, after: next.text });
+        } else if (op.op === "remove") {
+          const hit = findClaim(profile, op.id);
+          if (!hit) continue;
+          const [gone] = profile.sections[hit.section].splice(hit.index, 1);
+          diff.removed.push({ section: hit.section, text: gone.text, reason: op.reason || "No longer accurate." });
+        }
+      }
+      const s = result.value.summary;
+      if (s && s.text.trim() && s.text.trim() !== profile.summary.text) {
+        const sources = s.sources.filter((x) => valid.has(x));
+        profile.summary = { text: s.text.trim(), sources: sources.length ? sources : profile.summary.sources, updatedIn: version };
+        diff.summaryChanged = true;
+      }
+    }
+  }
+
+  for (const s of skipped) await markChanges([s.id], "skipped", s.detail, null);
+
+  const processed = [...llmChanges, ...ruleChanges];
+  if (!processed.length) return;
+
+  if (diffSize(diff) === 0) {
+    await markChanges(
+      processed.map((c) => c.id),
+      "done",
+      "Reviewed. Nothing in it changes the profile.",
+      null,
+    );
+    if (tokensIn || tokensOut) {
+      // Still record the spend so cost reporting stays honest.
+      await q(
+        `INSERT INTO profile_versions (contact_id, version, data, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms)
+         VALUES ($1, $2, NULL, $3, NULL, $4, 'noop', $5, $6, $7, $8)`,
+        [
+          contact.id,
+          row.version,
+          "Reviewed new activity. No profile changes needed.",
+          JSON.stringify(processed.map((c) => ({ id: c.id, kind: c.kind, label: c.label }))),
+          tokensIn,
+          tokensOut,
+          model,
+          Date.now() - started,
+        ],
+      );
+    }
+    return;
+  }
+
+  const summary =
+    changeSummary ||
+    [
+      diff.added.length && `${diff.added.length} added`,
+      diff.updated.length && `${diff.updated.length} updated`,
+      diff.removed.length && `${diff.removed.length} removed`,
+    ]
+      .filter(Boolean)
+      .join(", ");
+
+  await saveVersion({
+    contactId: contact.id,
+    token,
+    profile,
+    version,
+    summary,
+    diff,
+    changes: processed,
+    mode: llmChanges.length ? "update" : "rules",
+    model,
+    tokensIn,
+    tokensOut,
+    durationMs: Date.now() - started,
+  });
+  await markChanges(
+    processed.map((c) => c.id),
+    "done",
+    null,
+    version,
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Worker entry point                                                  */
+/* ------------------------------------------------------------------ */
+
+const running = new Set<string>();
+
+/**
+ * Processes everything queued for a contact. Coalesces bursts into one
+ * model call, never overwrites a good profile on failure, and is safe to call
+ * from many requests at once (only the lock holder does work).
+ */
+export async function processContact(contactId: string, opts: { debounceMs?: number } = {}) {
+  if (running.has(contactId)) return;
+  running.add(contactId);
+  const token = randomUUID();
+  try {
+    if (!(await acquireLock(contactId, token))) return;
+    try {
+      await sleep(opts.debounceMs ?? 1200);
+      const contact = await getContact(contactId);
+      if (!contact) return;
+      for (let round = 0; round < 4; round++) {
+        await q(`UPDATE changes SET status = 'pending' WHERE contact_id = $1 AND status = 'processing'`, [contactId]);
+        const row = await q1(`SELECT version, data FROM profiles WHERE contact_id = $1`, [contactId]);
+        if (!row) return;
+        const changes = await q(
+          `UPDATE changes SET status = 'processing' WHERE contact_id = $1 AND status = 'pending' RETURNING *`,
+          [contactId],
+        );
+        changes.sort((a, b) => a.id - b.id);
+        const needsBuild = !row.data || changes.some((c) => c.kind === "rebuild");
+        if (!needsBuild && !changes.length) break;
+        if (!llmConfigured() && (needsBuild || changes.some((c) => c.kind !== "note_deleted"))) {
+          throw new Error("No model is configured. Add OPENROUTER_API_KEY to the environment.");
+        }
+        try {
+          if (needsBuild) await fullBuild(contact, token, row.version, changes);
+          else await incrementalUpdate(contact, token, row, changes);
+        } catch (err) {
+          const message = (err as Error).message || "Unknown error";
+          await markChanges(
+            changes.map((c) => c.id),
+            "failed",
+            message,
+            null,
+          );
+          throw err;
+        }
+        await extendLock(contactId, token);
+      }
+    } finally {
+      await releaseLock(contactId, token);
+    }
+  } catch (err) {
+    const message = (err as Error).message || "Unknown error";
+    console.error(`[agent] ${contactId}: ${message}`);
+    await q(`UPDATE profiles SET last_error = $2, last_error_at = now() WHERE contact_id = $1`, [contactId, message]);
+  } finally {
+    running.delete(contactId);
+  }
+}
+
+export async function retryFailed(contactId: string) {
+  await q(`UPDATE changes SET status = 'pending', detail = NULL WHERE contact_id = $1 AND status = 'failed'`, [
+    contactId,
+  ]);
+  await q(`UPDATE profiles SET last_error = NULL, last_error_at = NULL WHERE contact_id = $1`, [contactId]);
+}
