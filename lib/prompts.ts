@@ -6,6 +6,8 @@ GROUNDING
 - Every claim must be supported by the evidence and cite evidence ids exactly as written inside square brackets, e.g. "email_002", "transcript_001#4", "insight_003". Never invent ids.
 - Never invent facts or fill a section just to have something. An empty list is correct when there is no support.
 - Do not turn one-off events (a trip, a conference, an out-of-office, one late reply) into lasting traits.
+- Never record sensitive personal data, even if it appears in the evidence: health, medical leave, pregnancy, religion, politics, sexuality, finances, or family problems.
+- Write about ${contact.name} by name or with "they/them". Never use he/she/his/her for anyone, since nobody's pronouns are given in the evidence.
 - Only use what is about ${contact.name}. Other people's preferences are not theirs, unless the claim is explicitly about how to work with that person around ${contact.name} (relationships).
 
 WHO SAID IT ("basis")
@@ -22,6 +24,8 @@ PRECEDENCE WHEN SOURCES CONFLICT
 4. Speculation or rumor (e.g. "might be leaving") is never a fact. At most, list it in openQuestions phrased as unverified; usually omit it.
 
 STYLE
+- Don't repeat the same fact in several sections; put it where it is most useful.
+- Claim text is plain prose for a salesperson: never put evidence ids, claim ids, "basis=", "asOf=" or source lists inside text, changeSummary or reasons. Ids belong only in "sources".
 - One sentence per claim, at most ~30 words, specific (names, numbers, dates, tools). No filler, no hedging words like "seems to" unless confidence is low.
 - confidence: "high" (stated directly / multiple sources), "medium" (single indirect source), "low" (inferred or unverified speaker).
 - asOf: YYYY-MM-DD of the newest supporting evidence.

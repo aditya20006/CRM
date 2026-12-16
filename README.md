@@ -25,8 +25,9 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
 |---|---|---|
 | `OPENROUTER_API_KEY` | yes | Free key from https://openrouter.ai/keys |
 | `OPENROUTER_BASE_URL` | no | Any OpenAI-compatible endpoint. Default `https://openrouter.ai/api/v1`. Point it at Ollama (`http://localhost:11434/v1`), Groq, etc. to swap providers. |
-| `OPENROUTER_MODEL` | no | Default `openrouter/free` (auto-routes to an available free model). |
-| `OPENROUTER_FALLBACK_MODELS` | no | Comma-separated models OpenRouter tries if the primary fails. |
+| `OPENROUTER_MODEL` | no | Default `nvidia/nemotron-3.5-super-vl:free`. Avoid `openrouter/free` as the primary: it can route to 1–2B models. |
+| `OPENROUTER_FALLBACK_MODELS` | no | Comma-separated models OpenRouter tries if the primary is overloaded. |
+| `OPENROUTER_REASONING_TOKENS` | no | Cap on reasoning-model "thinking" tokens (default 1500; `0` disables). Without a cap, free reasoning models can spend the whole budget thinking and return nothing. |
 | `DATABASE_URL` | prod only | Postgres connection string. Set automatically by the Vercel ↔ Neon integration. |
 
 ---
@@ -144,5 +145,6 @@ Citation chips show type and date to everyone. Opening one you lack access to sh
 - **Full-history first build.** This is fine at ~12k tokens. For contacts with years of history I'd switch the first build to map-reduce over threads (per-thread extraction cached by `rfcMessageId`, then a merge step), so no single prompt grows unbounded.
 - **Worker model.** `after()` + polling is enough for a demo on Vercel. In production I'd use a durable queue (Vercel Queues, SQS or Postgres `SKIP LOCKED`) with per-contact concurrency 1 and dead-lettering.
 - **Noise classifier.** It is rule-based on purpose (free, predictable). A tiny model could catch edge cases (for example vendor marketing from a human sender).
-- **Free models.** `openrouter/free` routes between models of varying quality, and free accounts are limited to about 50 requests a day. The code is model-agnostic. Pin a stronger model in `OPENROUTER_MODEL` for consistent results.
+- **Free models.** Free providers are often overloaded (shared upstream rate limits), and free accounts are limited to about 50 requests a day. The app tolerates this with fallback models, retries, and "keep the last good profile". With the default Nemotron model, measured costs on the seed data were: full builds of 3.4k–14.6k input tokens (40–70 s), and incremental updates of 2.7k–3.7k input tokens each. Pin a paid model in `OPENROUTER_MODEL` for consistent latency.
+- **Code-enforced guardrails over prompt-only rules.** Real-model testing showed models sometimes ignore instructions, so the important rules are also enforced after the call: citation validation, downgrading "said by the contact" claims backed only by unverified speakers to *Unconfirmed*, and stripping ids or metadata copied into claim text. Sensitive personal data (health and similar) is excluded by the prompt. A deterministic filter would be the next step.
 - **Evaluation.** Next step: a fixture-based eval for each seed quirk (GCP → Azure, rumour deletion, OOO noise, unverified speakers), asserting on claims and citations.

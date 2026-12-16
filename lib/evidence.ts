@@ -188,6 +188,26 @@ export async function buildEvidence(contact: Contact, filter?: EvidenceFilter): 
   return { text: parts.join("\n\n"), refs, counts };
 }
 
+/**
+ * Transcript refs whose speaker is NOT verifiably the contact (unidentified
+ * labels, or labels matching someone else). Used to stop the model from
+ * presenting those lines as the contact's own words.
+ */
+export async function unverifiedContactLines(contact: Contact): Promise<Set<string>> {
+  const users = await getUsers();
+  const rows = await q(
+    `SELECT t.transcript_id, t.ordinal, t.speaker_name, t.speaker_user_id, m.attendees
+     FROM transcript_entries t JOIN meetings m ON m.id = t.meeting_id WHERE m.contact_ids @> $1::jsonb`,
+    [JSON.stringify([contact.id])],
+  );
+  const out = new Set<string>();
+  for (const r of rows) {
+    const { kind } = speakerTag(r.speaker_name, r.speaker_user_id, contact, r.attendees || [], users);
+    if (kind !== "contact") out.add(`${r.transcript_id}#${r.ordinal}`);
+  }
+  return out;
+}
+
 /** All refs that currently exist for a contact (used to validate model citations). */
 export async function validRefs(contactId: string): Promise<Set<string>> {
   const [emails, lines, notes] = await Promise.all([

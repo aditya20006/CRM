@@ -27,6 +27,11 @@ export function modelName() {
   return process.env.OPENROUTER_MODEL || "openrouter/free";
 }
 
+function reasoningBudget() {
+  const v = Number(process.env.OPENROUTER_REASONING_TOKENS ?? 1500);
+  return Number.isFinite(v) && v >= 0 ? v : 1500;
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function callOnce(
@@ -58,8 +63,11 @@ async function callOnce(
         ...(fallbacks.length ? { models: [modelName(), ...fallbacks] } : {}),
         messages,
         temperature: 0.1,
-        max_tokens: opts.maxTokens,
+        // Reasoning models otherwise spend the whole budget thinking and return
+        // no answer: cap the thinking and reserve the rest for the JSON.
+        max_tokens: opts.maxTokens + reasoningBudget(),
         response_format: { type: "json_object" },
+        reasoning: reasoningBudget() > 0 ? { max_tokens: reasoningBudget(), exclude: true } : { enabled: false },
       }),
     });
   } catch (err) {
@@ -81,8 +89,8 @@ async function callOnce(
   let data: {
     model?: string;
     error?: { message?: string };
-    choices?: { message?: { content?: string } }[];
-    usage?: { prompt_tokens?: number; completion_tokens?: number };
+    choices?: { message?: { content?: string; reasoning?: string }; finish_reason?: string; native_finish_reason?: string }[];
+    usage?: { prompt_tokens?: number; completion_tokens?: number; completion_tokens_details?: { reasoning_tokens?: number } };
   };
   try {
     data = JSON.parse(raw);
@@ -91,7 +99,19 @@ async function callOnce(
   }
   if (data.error) throw new LlmError(`Model error: ${data.error.message ?? "unknown"}`, true);
   const content = data.choices?.[0]?.message?.content;
-  if (!content) throw new LlmError("The model returned an empty response.", true);
+  if (!content) {
+    const ch = data.choices?.[0];
+    console.error(
+      `[llm] empty content from ${data.model}: finish=${ch?.finish_reason}/${ch?.native_finish_reason} ` +
+        `completion=${data.usage?.completion_tokens} reasoning=${data.usage?.completion_tokens_details?.reasoning_tokens} ` +
+        `reasoningChars=${ch?.message?.reasoning?.length ?? 0}`,
+    );
+  }
+  if (!content)
+    throw new LlmError(
+      `The model (${data.model ?? modelName()}) returned an empty response. Free models are often overloaded; try again shortly.`,
+      true,
+    );
   return {
     content,
     model: data.model || modelName(),

@@ -46,8 +46,10 @@ export async function contactState(contactId: string) {
     lastChange: lastVersion,
     refs: await describeRefs([...refs]),
     status: {
-      working: Boolean(p?.locked) || (counts?.processing ?? 0) > 0,
-      pending: counts?.pending ?? 0,
+      // Only an active lease means work is running; "processing" rows without
+      // one are orphans that the next worker re-queues.
+      working: Boolean(p?.locked),
+      pending: (counts?.pending ?? 0) + (p?.locked ? 0 : (counts?.processing ?? 0)),
       failed: counts?.failed ?? 0,
       lastError: p?.last_error ?? null,
       llmConfigured: llmConfigured(),
@@ -65,6 +67,12 @@ export async function shouldProcess(contactId: string) {
     [contactId],
   );
   if (!row || row.locked || !llmConfigured()) return false;
+  if (row.last_error?.startsWith("No model is configured")) {
+    // A key has been added since that failure: clear it and resume.
+    await q(`UPDATE profiles SET last_error = NULL, last_error_at = NULL WHERE contact_id = $1`, [contactId]);
+    await q(`UPDATE changes SET status = 'pending', detail = NULL WHERE contact_id = $1 AND status = 'failed'`, [contactId]);
+    return true;
+  }
   if (row.last_error) return false; // wait for an explicit retry, protects rate limits
   return row.needs_build || row.queued > 0;
 }

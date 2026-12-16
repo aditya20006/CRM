@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { q, q1, type Row } from "./db";
-import { buildEvidence, getContact, validRefs, type Contact } from "./evidence";
+import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Contact } from "./evidence";
 import { completeJson, llmConfigured } from "./llm";
 import { fullBuildPrompt, patchPrompt } from "./prompts";
 import { NOISE_LABEL } from "./clean";
@@ -79,19 +79,45 @@ function emptyProfile(): Profile {
   };
 }
 
-function toClaim(raw: unknown, valid: Set<string>, section: SectionKey, id: string, version: number): Claim | null {
+const ID_TOKEN = /\b(?:email|transcript|insight|entry|meeting)_[\w#-]+|\[c\d+\]/;
+
+/** Removes ids and copied metadata that models sometimes leak into prose. */
+export function cleanText(text: string) {
+  return text
+    .replace(/\s*\([^()]*\b(?:basis|asOf|confidence)=[^()]*\)/g, "")
+    .replace(/\s*\([^()]*\bsources?:[^()]*\)/gi, "")
+    .replace(new RegExp(`\\s*\\([^()]*(?:${ID_TOKEN.source})[^()]*\\)`, "g"), "")
+    .replace(new RegExp(ID_TOKEN.source, "g"), "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([.,;:])/g, "$1")
+    .trim();
+}
+
+function toClaim(
+  raw: unknown,
+  valid: Set<string>,
+  section: SectionKey,
+  id: string,
+  version: number,
+  unverified: Set<string> = new Set(),
+): Claim | null {
   const parsed = LlmClaimSchema.safeParse(raw);
   if (!parsed.success) return null;
   const c = parsed.data;
   const sources = [...new Set(c.sources.filter((s) => valid.has(s)))];
   // Grounding gate: every claim except open questions must cite real evidence.
   if (!sources.length && section !== "openQuestions") return null;
+  // Speaker gate: "the contact said it" needs at least one source that is not
+  // an unverified transcript line; otherwise it is shown as unconfirmed.
+  const onlyUnverified = sources.length > 0 && sources.every((s) => unverified.has(s));
+  const text = cleanText(c.text);
+  if (text.length < 3) return null;
   return {
     id,
-    text: c.text.trim(),
+    text,
     sources,
     basis: c.basis,
-    confidence: c.confidence,
+    confidence: c.basis === "contact" && onlyUnverified ? "low" : c.confidence,
     asOf: c.asOf && /^\d{4}-\d{2}-\d{2}/.test(c.asOf) ? c.asOf.slice(0, 10) : null,
     person: section === "relationships" ? (c.person ?? null) : null,
     updatedIn: version,
@@ -184,9 +210,10 @@ async function fullBuild(contact: Contact, token: string, currentVersion: number
   const result = await completeJson(system, user, (v) => LlmFullSchema.parse(v), { maxTokens: 7000 });
   const version = currentVersion + 1;
   const profile = emptyProfile();
+  const unverified = await unverifiedContactLines(contact);
   for (const key of SECTION_KEYS) {
     for (const raw of result.value.sections[key] ?? []) {
-      const claim = toClaim(raw, evidence.refs, key, `c${profile.nextId}`, version);
+      const claim = toClaim(raw, evidence.refs, key, `c${profile.nextId}`, version, unverified);
       if (claim) {
         profile.sections[key].push(claim);
         profile.nextId++;
@@ -194,7 +221,7 @@ async function fullBuild(contact: Contact, token: string, currentVersion: number
     }
   }
   profile.summary = {
-    text: result.value.summary.text.trim(),
+    text: cleanText(result.value.summary.text),
     sources: result.value.summary.sources.filter((s) => evidence.refs.has(s)),
     updatedIn: version,
   };
@@ -290,21 +317,39 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
   }
 
   // ---- Deterministic: drop citations to deleted notes; drop claims left unsupported.
+  // Claims that still have other sources may have been shaped by the deleted
+  // note, so those (and only those) are sent to the model for a re-check.
+  let citationsDropped = 0;
+  const recheck: string[] = [];
   if (deletedIds.length) {
     const del = new Set(deletedIds);
     for (const key of SECTION_KEYS) {
       profile.sections[key] = profile.sections[key].filter((c) => {
         if (!c.sources.some((s) => del.has(s))) return true;
         c.sources = c.sources.filter((s) => !del.has(s));
+        citationsDropped++;
         if (c.sources.length === 0) {
           diff.removed.push({ section: key, text: c.text, reason: "Its only source, a teammate note, was deleted." });
           return false;
         }
+        recheck.push(c.id);
         c.updatedIn = version;
         return true;
       });
     }
+    const before = profile.summary.sources.length;
     profile.summary.sources = profile.summary.sources.filter((s) => !del.has(s));
+    citationsDropped += before - profile.summary.sources.length;
+  }
+  let retracted = "";
+  if (recheck.length) {
+    const gone = await q(`SELECT id, author_name, text FROM insights WHERE id = ANY($1)`, [deletedIds]);
+    retracted = `## RETRACTED NOTES (deleted by their authors; never cite them, and drop anything only they supported)\n${gone
+      .map((n) => `- ${n.author_name} deleted: "${n.text}"`)
+      .join("\n")}`;
+    notes.push(
+      `A teammate note was deleted. Claims ${recheck.map((id) => `[${id}]`).join(", ")} partly relied on it. Re-check them: rewrite or remove anything that only the deleted note supported, including any mention of it.`,
+    );
   }
 
   // ---- LLM patch over only the new evidence.
@@ -312,24 +357,28 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
   let tokensIn = 0;
   let tokensOut = 0;
   let changeSummary = "";
-  if (llmChanges.length) {
-    const evidence = await buildEvidence(contact, { emailIds, transcriptIds, insightIds });
-    if (evidence.refs.size) {
-      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile), evidence.text, notes);
+  if (llmChanges.length || recheck.length) {
+    const evidence = llmChanges.length
+      ? await buildEvidence(contact, { emailIds, transcriptIds, insightIds })
+      : { text: "", refs: new Set<string>() };
+    const evidenceText = [evidence.text, retracted].filter(Boolean).join("\n\n");
+    if (evidence.refs.size || recheck.length) {
+      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile), evidenceText, notes);
       await extendLock(contact.id, token);
       const result = await completeJson(system, user, (v) => LlmPatchSchema.parse(v), { maxTokens: 3500 });
       model = result.model;
       tokensIn = result.tokensIn;
       tokensOut = result.tokensOut;
-      changeSummary = result.value.changeSummary.trim();
+      changeSummary = cleanText(result.value.changeSummary);
       const valid = await validRefs(contact.id);
+      const unverified = await unverifiedContactLines(contact);
 
       for (const rawOp of result.value.ops) {
         const parsed = LlmOpSchema.safeParse(rawOp);
         if (!parsed.success) continue;
         const op = parsed.data;
         if (op.op === "add") {
-          const claim = toClaim(op.claim, valid, op.section, `c${profile.nextId}`, version);
+          const claim = toClaim(op.claim, valid, op.section, `c${profile.nextId}`, version, unverified);
           if (!claim) continue;
           const dupe = profile.sections[op.section].some((c) => c.text.toLowerCase() === claim.text.toLowerCase());
           if (dupe) continue;
@@ -346,6 +395,7 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
             hit.section,
             before.id,
             version,
+            unverified,
           );
           if (!next) continue;
           if (!next.sources.length) next.sources = before.sources;
@@ -356,13 +406,13 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
           const hit = findClaim(profile, op.id);
           if (!hit) continue;
           const [gone] = profile.sections[hit.section].splice(hit.index, 1);
-          diff.removed.push({ section: hit.section, text: gone.text, reason: op.reason || "No longer accurate." });
+          diff.removed.push({ section: hit.section, text: gone.text, reason: cleanText(op.reason) || "No longer accurate." });
         }
       }
       const s = result.value.summary;
-      if (s && s.text.trim() && s.text.trim() !== profile.summary.text) {
+      if (s && cleanText(s.text) && cleanText(s.text) !== profile.summary.text) {
         const sources = s.sources.filter((x) => valid.has(x));
-        profile.summary = { text: s.text.trim(), sources: sources.length ? sources : profile.summary.sources, updatedIn: version };
+        profile.summary = { text: cleanText(s.text), sources: sources.length ? sources : profile.summary.sources, updatedIn: version };
         diff.summaryChanged = true;
       }
     }
@@ -373,7 +423,10 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
   const processed = [...llmChanges, ...ruleChanges];
   if (!processed.length) return;
 
-  if (diffSize(diff) === 0) {
+  if (diffSize(diff) === 0 && citationsDropped > 0 && !changeSummary) {
+    changeSummary = "Removed citations to a deleted teammate note; the claims they backed are still supported elsewhere.";
+  }
+  if (diffSize(diff) === 0 && citationsDropped === 0) {
     await markChanges(
       processed.map((c) => c.id),
       "done",
@@ -418,7 +471,7 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
     summary,
     diff,
     changes: processed,
-    mode: llmChanges.length ? "update" : "rules",
+    mode: model ? "update" : "rules",
     model,
     tokensIn,
     tokensOut,
@@ -457,6 +510,14 @@ export async function processContact(contactId: string, opts: { debounceMs?: num
         await q(`UPDATE changes SET status = 'pending' WHERE contact_id = $1 AND status = 'processing'`, [contactId]);
         const row = await q1(`SELECT version, data FROM profiles WHERE contact_id = $1`, [contactId]);
         if (!row) return;
+        if (!llmConfigured()) {
+          // Leave the queue untouched so it runs as soon as a key is configured.
+          const onlyDeletes = await q1(
+            `SELECT bool_and(kind = 'note_deleted') AS ok FROM changes WHERE contact_id = $1 AND status = 'pending'`,
+            [contactId],
+          );
+          if (!row.data || !onlyDeletes?.ok) break;
+        }
         const changes = await q(
           `UPDATE changes SET status = 'processing' WHERE contact_id = $1 AND status = 'pending' RETURNING *`,
           [contactId],
@@ -464,9 +525,6 @@ export async function processContact(contactId: string, opts: { debounceMs?: num
         changes.sort((a, b) => a.id - b.id);
         const needsBuild = !row.data || changes.some((c) => c.kind === "rebuild");
         if (!needsBuild && !changes.length) break;
-        if (!llmConfigured() && (needsBuild || changes.some((c) => c.kind !== "note_deleted"))) {
-          throw new Error("No model is configured. Add OPENROUTER_API_KEY to the environment.");
-        }
         try {
           if (needsBuild) await fullBuild(contact, token, row.version, changes);
           else await incrementalUpdate(contact, token, row, changes);
