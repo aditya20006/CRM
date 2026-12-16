@@ -10,8 +10,40 @@ import { CircleAlert, Inbox, Monitor, Moon, RotateCcw, Sun } from "lucide-react"
 import { ViewerContext, fetcher, setRequestViewer, useViewer } from "@/lib/client";
 import { Avatar, Spinner } from "./ui";
 import { ToastProvider } from "./toast";
-import { ProfileView } from "./profile-view";
-import { SidePanel, type PanelTab } from "./side-panel";
+import { ProfileBody, ProfileHeader, type SourceRequest } from "./profile-view";
+import { HistoryTab, NotesTab } from "./contact-tabs";
+import { SourceDrawer } from "./source-drawer";
+
+type PageTab = "profile" | "history" | "notes";
+
+function PageTabs({
+  value,
+  onChange,
+  items,
+}: {
+  value: PageTab;
+  onChange: (v: PageTab) => void;
+  items: { value: PageTab; label: string }[];
+}) {
+  return (
+    <div role="tablist" className="sticky top-0 z-10 -mx-1 mb-6 mt-5 flex gap-6 border-b border-border bg-bg px-1 pt-2">
+      {items.map((it) => (
+        <button
+          key={it.value}
+          role="tab"
+          aria-selected={value === it.value}
+          onClick={() => onChange(it.value)}
+          className={clsx(
+            "-mb-px border-b-2 pb-2.5 text-[14px] font-medium transition-colors",
+            value === it.value ? "border-text text-text" : "border-transparent text-muted hover:text-text",
+          )}
+        >
+          {it.label}
+        </button>
+      ))}
+    </div>
+  );
+}
 import { IncomingDialog, LogActivityDialog, ResetDialog } from "./dialogs";
 import type { ContactListItem, ContactState, User } from "./types";
 
@@ -42,8 +74,8 @@ export function Workspace({ contactId }: { contactId: string }) {
 function Shell({ contactId }: { contactId: string }) {
   const router = useRouter();
   const { mutate: globalMutate } = useSWRConfig();
-  const [tab, setTab] = useState<PanelTab>("activity");
-  const [sourceRef, setSourceRef] = useState<string | null>(null);
+  const [tab, setTab] = useState<PageTab>("profile");
+  const [sources, setSources] = useState<SourceRequest | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [incomingOpen, setIncomingOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
@@ -63,8 +95,8 @@ function Shell({ contactId }: { contactId: string }) {
   const unsynced = incoming?.events.filter((e) => !e.appliedAt).length ?? 0;
 
   useEffect(() => {
-    setSourceRef(null);
-    setTab((t) => (t === "source" ? "activity" : t));
+    setSources(null);
+    setTab("profile");
   }, [contactId]);
 
   const refreshAll = useCallback(() => {
@@ -73,12 +105,8 @@ function Shell({ contactId }: { contactId: string }) {
     globalMutate((key) => typeof key === "string" && key.startsWith(`/api/contacts/${contactId}/`));
   }, [mutate, mutateBoot, globalMutate, contactId]);
 
-  const selectRef = (ref: string) => {
-    setSourceRef(ref);
-    setTab("source");
-  };
-
   const working = Boolean(state && (state.status.working || state.status.pending > 0));
+  const firstName = state?.contact.name.split(" ")[0] ?? "";
 
   return (
     <div className="flex h-dvh overflow-hidden">
@@ -91,41 +119,45 @@ function Shell({ contactId }: { contactId: string }) {
         onReset={() => setResetOpen(true)}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col xl:flex-row">
-        <main className="scroll-thin min-w-0 flex-1 overflow-y-auto">
-          <MobileContactBar contacts={boot?.contacts ?? []} activeId={contactId} onPick={(id) => router.push(`/contacts/${id}`)} />
+      <main className="scroll-thin min-w-0 flex-1 overflow-y-auto">
+        <MobileContactBar contacts={boot?.contacts ?? []} activeId={contactId} onPick={(id) => router.push(`/contacts/${id}`)} />
+        <div className="mx-auto w-full max-w-3xl px-5 pb-16 pt-8 sm:px-8">
           {error ? (
-            <div className="p-10 text-[13px] text-danger">{error.message}</div>
+            <p className="text-[14px] text-danger">{error.message}</p>
           ) : !state ? (
-            <div className="flex items-center gap-2 p-10 text-[13px] text-muted">
+            <p className="flex items-center gap-2 text-[14px] text-muted">
               <Spinner className="size-4" /> Loading
-            </div>
+            </p>
           ) : (
-            <ProfileView
-              state={state}
-              selectedRef={tab === "source" ? sourceRef : null}
-              onSelectRef={selectRef}
-              onLogActivity={() => setLogOpen(true)}
-              onShowActivity={() => setTab("activity")}
-              onChanged={refreshAll}
-            />
+            <>
+              <ProfileHeader state={state} onLogActivity={() => setLogOpen(true)} onChanged={refreshAll} />
+              <PageTabs
+                value={tab}
+                onChange={setTab}
+                items={[
+                  { value: "profile", label: "Profile" },
+                  { value: "history", label: "History" },
+                  { value: "notes", label: "Notes" },
+                ]}
+              />
+              {tab === "profile" && (
+                <ProfileBody
+                  state={state}
+                  onOpenSources={setSources}
+                  onShowActivity={() => setTab("history")}
+                  onChanged={refreshAll}
+                />
+              )}
+              {tab === "history" && <HistoryTab contactId={contactId} working={working} onChanged={refreshAll} />}
+              {tab === "notes" && (
+                <NotesTab contactId={contactId} firstName={firstName} working={working} onChanged={refreshAll} />
+              )}
+            </>
           )}
-        </main>
-        <aside className="h-[60vh] shrink-0 border-t border-border bg-surface xl:h-auto xl:w-[380px] xl:border-l xl:border-t-0">
-          <SidePanel
-            contactId={contactId}
-            tab={tab}
-            setTab={setTab}
-            sourceRef={sourceRef}
-            onCloseSource={() => {
-              setSourceRef(null);
-              setTab("activity");
-            }}
-            working={working}
-            onChanged={refreshAll}
-          />
-        </aside>
-      </div>
+        </div>
+      </main>
+
+      <SourceDrawer request={sources} onClose={() => setSources(null)} />
 
       {state && (
         <LogActivityDialog open={logOpen} onClose={() => setLogOpen(false)} contact={state.contact} onLogged={refreshAll} />

@@ -2,6 +2,7 @@ import { q, q1 } from "./db";
 import { describeRefs } from "./evidence";
 import { llmConfigured, modelName } from "./llm";
 import { SECTION_KEYS, type Profile } from "./types";
+import { cleanText } from "./text";
 
 export async function listContacts() {
   return q(
@@ -31,8 +32,13 @@ export async function contactState(contactId: string) {
   const profile = (p?.data ?? null) as Profile | null;
   const refs = new Set<string>();
   if (profile) {
+    profile.summary.text = cleanText(profile.summary.text);
     profile.summary.sources.forEach((r) => refs.add(r));
-    for (const k of SECTION_KEYS) profile.sections[k].forEach((c) => c.sources.forEach((r) => refs.add(r)));
+    for (const k of SECTION_KEYS)
+      profile.sections[k].forEach((c) => {
+        c.text = cleanText(c.text);
+        c.sources.forEach((r) => refs.add(r));
+      });
   }
   const lastVersion = await q1(
     `SELECT summary, created_at, mode FROM profile_versions WHERE contact_id = $1 AND data IS NOT NULL ORDER BY id DESC LIMIT 1`,

@@ -13,13 +13,13 @@ export const SECTION_KEYS = [
 export type SectionKey = (typeof SECTION_KEYS)[number];
 
 export const SECTION_META: Record<SectionKey, { title: string; empty: string }> = {
-  role: { title: "Role & scope", empty: "No role details in the record yet." },
-  relationships: { title: "Key relationships", empty: "No relationships identified yet." },
-  goals: { title: "Goals & priorities", empty: "No stated goals yet." },
-  concerns: { title: "Concerns & risks", empty: "No concerns raised so far." },
-  communication: { title: "Communication & working style", empty: "No stated preferences yet." },
-  personal: { title: "Personal details", empty: "Nothing personal in the record. Leave this to them." },
-  changes: { title: "What has changed", empty: "No changes in direction recorded." },
+  role: { title: "Role and responsibilities", empty: "Nothing recorded yet." },
+  relationships: { title: "People around them", empty: "Nothing recorded yet." },
+  goals: { title: "What they want", empty: "Nothing recorded yet." },
+  concerns: { title: "Concerns and risks", empty: "None raised so far." },
+  communication: { title: "How to work with them", empty: "Nothing recorded yet." },
+  personal: { title: "Personal details", empty: "Nothing recorded." },
+  changes: { title: "What has changed", empty: "Nothing has changed direction so far." },
   openQuestions: { title: "Open questions", empty: "No open questions." },
 };
 

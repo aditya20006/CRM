@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+﻿import { randomUUID } from "node:crypto";
 import { q, q1, type Row } from "./db";
+import { cleanText } from "./text";
 import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Contact } from "./evidence";
 import { completeJson, llmConfigured } from "./llm";
 import { fullBuildPrompt, patchPrompt } from "./prompts";
@@ -77,20 +78,6 @@ function emptyProfile(): Profile {
     sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, []])) as unknown as Record<SectionKey, Claim[]>,
     nextId: 1,
   };
-}
-
-const ID_TOKEN = /\b(?:email|transcript|insight|entry|meeting)_[\w#-]+|\[c\d+\]/;
-
-/** Removes ids and copied metadata that models sometimes leak into prose. */
-export function cleanText(text: string) {
-  return text
-    .replace(/\s*\([^()]*\b(?:basis|asOf|confidence)=[^()]*\)/g, "")
-    .replace(/\s*\([^()]*\bsources?:[^()]*\)/gi, "")
-    .replace(new RegExp(`\\s*\\([^()]*(?:${ID_TOKEN.source})[^()]*\\)`, "g"), "")
-    .replace(new RegExp(ID_TOKEN.source, "g"), "")
-    .replace(/\s{2,}/g, " ")
-    .replace(/\s+([.,;:])/g, "$1")
-    .trim();
 }
 
 function toClaim(
