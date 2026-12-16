@@ -55,6 +55,16 @@ export const LlmClaimSchema = z.object({
   confidence: looseConfidence.default("high"),
   asOf: z.string().nullish().catch(null),
   person: z.string().nullish().catch(null),
+  urgency: z
+    .unknown()
+    .transform((v) => (String(v ?? "").toLowerCase().startsWith("h") ? ("high" as const) : ("normal" as const)))
+    .catch("normal" as const)
+    .default("normal"),
+  confidential: z
+    .unknown()
+    .transform((v) => v === true || String(v).toLowerCase() === "true")
+    .catch(false)
+    .default(false),
 });
 export type LlmClaim = z.infer<typeof LlmClaimSchema>;
 
@@ -86,7 +96,14 @@ export interface Claim {
   asOf: string | null;
   person: string | null;
   updatedIn: number;
+  /** Deadline soon, an ultimatum or an active blocker. */
+  urgency?: "high" | "normal";
+  /** Shared in confidence or about one of our teammates: only people who can open a source see it. */
+  confidential?: boolean;
 }
+
+/** Diff entries for confidential claims carry their sources so history can be filtered per teammate. */
+type Restricted = { restricted?: string[] };
 
 export interface Profile {
   summary: { text: string; sources: string[]; updatedIn: number };
@@ -95,9 +112,9 @@ export interface Profile {
 }
 
 export interface VersionDiff {
-  added: { section: SectionKey; text: string }[];
-  updated: { section: SectionKey; before: string; after: string }[];
-  removed: { section: SectionKey; text: string; reason: string }[];
+  added: ({ section: SectionKey; text: string } & Restricted)[];
+  updated: ({ section: SectionKey; before: string; after: string } & Restricted)[];
+  removed: ({ section: SectionKey; text: string; reason: string } & Restricted)[];
   summaryChanged: boolean;
 }
 

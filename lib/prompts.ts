@@ -23,6 +23,16 @@ PRECEDENCE WHEN SOURCES CONFLICT
 3. Newer evidence beats older evidence. Keep only the current value in the main sections and record the shift in "changes" (old -> new, with when and why).
 4. Speculation or rumor (e.g. "might be leaving") is never a fact. At most, list it in openQuestions phrased as unverified; usually omit it.
 
+CONFIDENTIALITY (weigh who was in the conversation)
+- Each email shows From/To/Cc and each meeting its invitees. Only those people heard it.
+- Set "confidential": true when the claim (a) is about one of OUR teammates (criticism of them, wanting them added to or removed from calls, complaints about them), (b) was said in confidence ("between us", "off the record", "don't share", "just for you"), or (c) came through a private one-to-one channel and would embarrass or hurt someone if forwarded.
+- A confidential claim is shown only to teammates who were part of that conversation, so cite only the sources from that conversation, and keep it as its own claim: never merge it into a non-confidential claim.
+- Never put confidential content in the summary or in changeSummary.
+- Ordinary business facts (budget, tech stack, deadlines, preferences about format) are not confidential even if they came from a one-to-one email.
+
+URGENCY
+- "urgency": "high" for goals, concerns and open questions with a deadline within ~30 days of today, an ultimatum (e.g. "or we'll switch vendors"), or an active blocker; otherwise "normal".
+
 STYLE
 - Don't repeat the same fact in several sections; put it where it is most useful.
 - Claim text is plain prose for a salesperson: never put evidence ids, claim ids, "basis=", "asOf=" or source lists inside text, changeSummary or reasons. Ids belong only in "sources".
@@ -41,7 +51,7 @@ const SECTIONS_GUIDE = `SECTIONS
 - changes: facts that changed over time (old -> new, when).
 - openQuestions: gaps worth clarifying on the next call, or unverified items. Sources optional.`;
 
-const CLAIM_SHAPE = `{"text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null}`;
+const CLAIM_SHAPE = `{"text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal", "confidential": boolean}`;
 
 export function fullBuildPrompt(contact: Contact, today: string, evidence: string) {
   const system = `${RULES(contact, today)}

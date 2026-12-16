@@ -24,6 +24,8 @@ const ORDER: SectionKey[] = [
 export interface SourceRequest {
   title: string;
   refs: string[];
+  /** Text to look for inside each source, so the matching passage can be highlighted. */
+  query: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -200,7 +202,7 @@ export function ProfileBody({
         </p>
         {visible(profile.summary.sources).length > 0 && (
           <button
-            onClick={() => onOpenSources({ title: "Summary", refs: visible(profile.summary.sources) })}
+            onClick={() => onOpenSources({ title: "Summary", refs: visible(profile.summary.sources), query: profile.summary.text })}
             className="mt-3 text-[13px] font-medium text-accent underline-offset-2 hover:underline"
           >
             Based on {visible(profile.summary.sources).length}{" "}
@@ -302,8 +304,16 @@ interface SectionProps {
 
 const PREVIEW = 3;
 
+/** Urgent first, then the most recent. */
+function byPriority(a: Claim, b: Claim) {
+  const u = (c: Claim) => (c.urgency === "high" ? 0 : 1);
+  if (u(a) !== u(b)) return u(a) - u(b);
+  return (b.asOf ?? "").localeCompare(a.asOf ?? "");
+}
+
 function Section(props: SectionProps) {
-  const { section, claims, isFresh, correcting } = props;
+  const { section, isFresh, correcting } = props;
+  const claims = [...props.claims].sort(byPriority);
   const meta = SECTION_META[section];
   const [expanded, setExpanded] = useState(false);
   if (claims.length === 0) return null;
@@ -389,6 +399,12 @@ function ClaimRow({
 
       <p className="mt-1 flex flex-wrap items-center gap-x-1.5 text-[13px] text-subtle">
         {fresh && <span className="font-medium text-accent">Updated ·</span>}
+        {claim.urgency === "high" && <span className="font-medium text-danger">Urgent ·</span>}
+        {claim.confidential && (
+          <span className="font-medium text-warn" title="Shared in confidence. Only teammates who were in that conversation can see this.">
+            Confidential ·
+          </span>
+        )}
         <span className={clsx(claim.basis === "correction" && "font-medium text-accent")}>
           {section === "openQuestions" && !claim.sources.length ? "Gap in the record" : attribution(claim.basis, firstName)}
         </span>
@@ -398,7 +414,7 @@ function ClaimRow({
           <>
             <span aria-hidden>·</span>
             <button
-              onClick={() => onOpenSources({ title: claim.text, refs: mine })}
+              onClick={() => onOpenSources({ title: claim.text, refs: mine, query: claim.text })}
               className="font-medium text-muted underline decoration-border-strong underline-offset-2 hover:text-text hover:decoration-current"
             >
               {n} {n === 1 ? "source" : "sources"}

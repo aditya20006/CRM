@@ -1,7 +1,7 @@
 import { q, q1 } from "./db";
 import { describeRefs } from "./evidence";
 import { llmConfigured, modelName } from "./llm";
-import { SECTION_KEYS, type Profile } from "./types";
+import { SECTION_KEYS, type Profile, type VersionDiff } from "./types";
 import { cleanText } from "./text";
 
 export async function listContacts() {
@@ -41,16 +41,28 @@ export async function contactState(contactId: string, viewerId: string) {
       });
   }
   const lastVersion = await q1(
-    `SELECT summary, created_at, mode FROM profile_versions WHERE contact_id = $1 AND data IS NOT NULL ORDER BY id DESC LIMIT 1`,
+    `SELECT summary, created_at, mode, diff FROM profile_versions WHERE contact_id = $1 AND data IS NOT NULL ORDER BY id DESC LIMIT 1`,
     [contactId],
   );
+  for (const r of restrictedRefs(lastVersion?.diff)) refs.add(r);
+  const info = await describeRefs([...refs], viewerId);
+  const canSee = (sources: string[]) => sources.some((r) => info[r]?.accessible);
+  if (profile) {
+    // Confidential claims reach only teammates who were part of that conversation.
+    for (const k of SECTION_KEYS) profile.sections[k] = profile.sections[k].filter((c) => !c.confidential || canSee(c.sources));
+  }
+  let lastChange = null;
+  if (lastVersion) {
+    const { hidden } = redactDiff(lastVersion.diff, canSee);
+    lastChange = { summary: hidden ? "Profile updated." : lastVersion.summary, created_at: lastVersion.created_at, mode: lastVersion.mode };
+  }
   return {
     contact,
     profile,
     version: p?.version ?? 0,
     updatedAt: p?.updated_at ?? null,
-    lastChange: lastVersion,
-    refs: await describeRefs([...refs], viewerId),
+    lastChange,
+    refs: info,
     status: {
       // Only an active lease means work is running; "processing" rows without
       // one are orphans that the next worker re-queues.
@@ -83,7 +95,26 @@ export async function shouldProcess(contactId: string) {
   return row.needs_build || row.queued > 0;
 }
 
-export async function activity(contactId: string) {
+function restrictedRefs(diff: VersionDiff | null | undefined) {
+  if (!diff) return [];
+  return [...diff.added, ...diff.updated, ...diff.removed].flatMap((e) => e.restricted ?? []);
+}
+
+/** Drops history entries about confidential claims the viewer may not see. */
+function redactDiff(diff: VersionDiff | null | undefined, canSee: (refs: string[]) => boolean) {
+  if (!diff) return { diff, hidden: 0 };
+  const ok = (e: { restricted?: string[] }) => !e.restricted || canSee(e.restricted);
+  const next: VersionDiff = {
+    ...diff,
+    added: diff.added.filter(ok),
+    updated: diff.updated.filter(ok),
+    removed: diff.removed.filter(ok),
+  };
+  const size = (d: VersionDiff) => d.added.length + d.updated.length + d.removed.length;
+  return { diff: next, hidden: size(diff) - size(next) };
+}
+
+export async function activity(contactId: string, viewerId: string) {
   const versions = await q(
     `SELECT id, version, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms, created_at
      FROM profile_versions WHERE contact_id = $1 ORDER BY id DESC LIMIT 50`,
@@ -100,7 +131,25 @@ export async function activity(contactId: string) {
      FROM profile_versions WHERE contact_id = $1`,
     [contactId],
   );
-  return { versions, changes, totals };
+  const allChanges = await q(`SELECT id, ref_id, kind FROM changes WHERE contact_id = $1`, [contactId]);
+  const refOf = new Map(allChanges.map((c) => [c.id, c.ref_id as string]));
+  const info = await describeRefs(
+    [...new Set([...versions.flatMap((v) => restrictedRefs(v.diff)), ...allChanges.map((c) => c.ref_id).filter(Boolean)])],
+    viewerId,
+  );
+  const canSee = (sources: string[]) => sources.some((r) => info[r]?.accessible);
+  // Activity from conversations the viewer wasn't part of is not listed at all.
+  // Deleted notes are not in `info`; their rows stay visible (they only say a note was deleted).
+  const hiddenRef = (ref: string | null | undefined) => Boolean(ref && info[ref] && !info[ref].accessible);
+  for (const v of versions) {
+    const { diff, hidden } = redactDiff(v.diff, canSee);
+    v.diff = diff;
+    const trigger = (v.trigger ?? []) as { id: number }[];
+    const visibleTrigger = trigger.filter((t) => !hiddenRef(refOf.get(t.id)));
+    if (hidden) v.summary = "Profile updated.";
+    v.trigger = visibleTrigger;
+  }
+  return { versions, changes: changes.filter((c) => !hiddenRef(c.ref_id)), totals };
 }
 
 export async function notesFor(contactId: string, viewerId: string) {

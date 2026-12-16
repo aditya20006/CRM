@@ -1,13 +1,14 @@
 "use client";
 
 import clsx from "clsx";
-import { useEffect } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import useSWR from "swr";
 import { Lock, Mail, Mic, StickyNote, X } from "lucide-react";
 import { fetcher, formatDateTime, useViewer } from "@/lib/client";
 import { IconButton, Spinner } from "./ui";
 import type { SourceDetail } from "./types";
 import type { SourceRequest } from "./profile-view";
+import { highlight } from "@/lib/highlight";
 
 export function SourceDrawer({ request, onClose }: { request: SourceRequest | null; onClose: () => void }) {
   useEffect(() => {
@@ -42,7 +43,7 @@ export function SourceDrawer({ request, onClose }: { request: SourceRequest | nu
         </div>
         <div className="scroll-thin flex-1 space-y-4 overflow-y-auto p-5">
           {request.refs.map((ref) => (
-            <SourceCard key={ref} sourceRef={ref} />
+            <SourceCard key={ref} sourceRef={ref} query={request.query} />
           ))}
         </div>
       </aside>
@@ -56,7 +57,7 @@ const TYPE = {
   note: { Icon: StickyNote, label: "Teammate note" },
 } as const;
 
-function SourceCard({ sourceRef }: { sourceRef: string }) {
+function SourceCard({ sourceRef, query }: { sourceRef: string; query: string }) {
   const { viewerId } = useViewer();
   const { data, error } = useSWR<SourceDetail>(`/api/sources?ref=${encodeURIComponent(sourceRef)}&viewer=${viewerId}`, fetcher);
 
@@ -112,10 +113,35 @@ function SourceCard({ sourceRef }: { sourceRef: string }) {
             {data.speakerNote && <p className="px-3 pt-1 text-[12px] text-subtle">{data.speakerNote}</p>}
           </div>
         ) : (
-          <p className="max-h-72 overflow-y-auto whitespace-pre-wrap text-[13px] leading-relaxed text-text">{data.body}</p>
+          <HighlightedBody body={data.body ?? ""} query={query} />
         )}
       </div>
     </article>
+  );
+}
+
+function HighlightedBody({ body, query }: { body: string; query: string }) {
+  const segs = useMemo(() => highlight(body, query), [body, query]);
+  const box = useRef<HTMLDivElement>(null);
+  const hasHit = segs.some((s) => s.hit);
+  useEffect(() => {
+    // Scroll the passage into view inside this card only.
+    const el = box.current;
+    const mark = el?.querySelector("mark");
+    if (el && mark) el.scrollTop = Math.max(0, (mark as HTMLElement).offsetTop - 40);
+  }, [segs]);
+  return (
+    <>
+      {hasHit && <p className="mb-2 text-[12px] font-medium text-subtle">The relevant part is highlighted.</p>}
+      <div ref={box} className="relative max-h-80 overflow-y-auto text-[13px] leading-relaxed text-muted">
+        {segs.map((s, i) => (
+          <span key={i}>
+            {s.hit ? <mark className="rounded bg-accent-soft px-0.5 font-medium text-text">{s.text}</mark> : s.text}
+            {s.br ? <br /> : " "}
+          </span>
+        ))}
+      </div>
+    </>
   );
 }
 

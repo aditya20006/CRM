@@ -1,4 +1,4 @@
-﻿import { randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { q, q1, type Row } from "./db";
 import { cleanText } from "./text";
 import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Contact } from "./evidence";
@@ -108,8 +108,16 @@ function toClaim(
     asOf: c.asOf && /^\d{4}-\d{2}-\d{2}/.test(c.asOf) ? c.asOf.slice(0, 10) : null,
     person: section === "relationships" ? (c.person ?? null) : null,
     updatedIn: version,
+    urgency: c.urgency,
+    confidential: c.confidential,
   };
 }
+
+/** History entries for confidential claims keep their sources, so other teammates never see them. */
+const restrictedOf = (...claims: (Claim | undefined)[]) => {
+  const conf = claims.filter((c): c is Claim => Boolean(c?.confidential));
+  return conf.length ? { restricted: [...new Set(conf.flatMap((c) => c.sources))] } : {};
+};
 
 function renderProfileForPatch(p: Profile) {
   const lines = [`SUMMARY: ${p.summary.text} (sources: ${p.summary.sources.join(", ") || "none"})`];
@@ -118,7 +126,7 @@ function renderProfileForPatch(p: Profile) {
     if (!p.sections[key].length) lines.push("(empty)");
     for (const c of p.sections[key]) {
       lines.push(
-        `[${c.id}] ${c.person ? `${c.person}: ` : ""}${c.text} (basis=${c.basis}; asOf=${c.asOf ?? "?"}; sources: ${c.sources.join(", ") || "none"})`,
+        `[${c.id}] ${c.person ? `${c.person}: ` : ""}${c.text} (basis=${c.basis}; asOf=${c.asOf ?? "?"}; urgency=${c.urgency ?? "normal"}${c.confidential ? "; CONFIDENTIAL" : ""}; sources: ${c.sources.join(", ") || "none"})`,
       );
     }
   }
@@ -316,7 +324,7 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
         c.sources = c.sources.filter((s) => !del.has(s));
         citationsDropped++;
         if (c.sources.length === 0) {
-          diff.removed.push({ section: key, text: c.text, reason: "Its only source, a teammate note, was deleted." });
+          diff.removed.push({ section: key, text: c.text, reason: "Its only source, a teammate note, was deleted.", ...(c.confidential ? { restricted: deletedIds } : {}) });
           return false;
         }
         recheck.push(c.id);
@@ -371,7 +379,7 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
           if (dupe) continue;
           profile.sections[op.section].push(claim);
           profile.nextId++;
-          diff.added.push({ section: op.section, text: claim.text });
+          diff.added.push({ section: op.section, text: claim.text, ...restrictedOf(claim) });
         } else if (op.op === "update") {
           const hit = findClaim(profile, op.id);
           if (!hit) continue;
@@ -393,12 +401,12 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
             next.sources = [...next.sources, ...newNotes];
           if (next.text === before.text && next.sources.join() === before.sources.join()) continue;
           profile.sections[hit.section][hit.index] = next;
-          diff.updated.push({ section: hit.section, before: before.text, after: next.text });
+          diff.updated.push({ section: hit.section, before: before.text, after: next.text, ...restrictedOf(before, next) });
         } else if (op.op === "remove") {
           const hit = findClaim(profile, op.id);
           if (!hit) continue;
           const [gone] = profile.sections[hit.section].splice(hit.index, 1);
-          diff.removed.push({ section: hit.section, text: gone.text, reason: cleanText(op.reason) || "No longer accurate." });
+          diff.removed.push({ section: hit.section, text: gone.text, reason: cleanText(op.reason) || "No longer accurate.", ...restrictedOf(gone) });
         }
       }
       const s = result.value.summary;

@@ -133,9 +133,15 @@ The profile is shared. The raw sources are not:
 - A note is readable only by its author.
 - A transcript is readable only by internal attendees.
 
-Citation chips show type and date to everyone. Opening one you lack access to shows who holds it, not the text. Notes by others show as *Private to Maya Lin*.
+Sources you can't open are not listed at all, and others' notes and activity rows from conversations you weren't in are hidden.
 
-**Known gap:** claim text is derived from all sources, so it can paraphrase restricted content. At scale I would store a `visibility` set per claim (the union of its sources' owners) and either hide claims a viewer can't back with an accessible source, or generate per-audience profile variants.
+**Confidential claims.** The model weighs who was in each conversation (From/To/Cc, meeting invitees) and marks a claim `confidential` when it was said in confidence, is about one of our own teammates (e.g. "keep Priya off the technical calls", told to Dev alone), or would hurt someone if forwarded. The server then drops confidential claims for any viewer who can't open at least one of their sources, and removes their entries from History (the version summary becomes a neutral "Profile updated."). Ordinary business facts from a one-to-one email (a confirmed date, a budget) stay shared. The model is told never to put confidential content in the summary.
+
+**Known gap:** this relies on the model flagging confidentiality; a missed flag means a sensitive paraphrase is shared. A stricter variant would default every claim backed only by single-mailbox sources to restricted.
+
+**Source highlighting.** When a source opens, the sentences that best match the statement (shared key words and numbers) are highlighted and scrolled into view. It is deterministic and needs no model call.
+
+**Ordering.** Each claim carries `urgency` (`high` for a deadline within ~30 days, an ultimatum or an active blocker). Sections list urgent claims first, then newest first.
 
 ---
 
