@@ -29,6 +29,8 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
 | `OPENROUTER_FALLBACK_MODELS` | no | Comma-separated models OpenRouter tries if the primary is overloaded. |
 | `OPENROUTER_REASONING_TOKENS` | no | Cap on reasoning-model "thinking" tokens (default 1500; `0` disables). Without a cap, free reasoning models can spend the whole budget thinking and return nothing. |
 | `DATABASE_URL` | prod only | Postgres connection string. Set automatically by the Vercel ↔ Neon integration. |
+| `DEMO_PASSWORD` | prod | Shared sign-in password. Empty locally means you sign in by picking a teammate. |
+| `SESSION_SECRET` | prod | Signs the session cookie (HMAC). |
 
 ---
 
@@ -43,7 +45,7 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
    - *Automatic reply from Elena*: filtered without a model call, with no profile churn.
    - *Maya added a correction* (Epic, not Oracle): applied over older evidence.
    - *Meeting recorded* with Jordan: adds the Austin move and timezone change, the $120K Q1 budget and the no-third-party-JS constraint.
-5. **Switch teammate** (bottom left, *Signed in as*). As Priya, open a citation to Maya's private note or to an email that is only in Dev's mailbox. You see that the source exists and who holds it, but not its contents.
+5. **Switch teammate.** Sign out (bottom left) and sign in as Dev or Maya. Each teammate sees only the sources they were part of (on the email, at the meeting, or author of the note); statements marked *Confidential* appear only for them.
 6. **Log activity** to paste any email or a `Speaker: text` transcript. **Reset** restores the seed data.
 
 ---

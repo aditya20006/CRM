@@ -6,8 +6,8 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { useTheme } from "next-themes";
-import { CircleAlert, Inbox, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
-import { ViewerContext, fetcher, setRequestViewer, useViewer } from "@/lib/client";
+import { CircleAlert, Inbox, LogOut, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { ViewerContext, fetcher, useViewer } from "@/lib/client";
 import { Avatar, Spinner } from "./ui";
 import { ToastProvider } from "./toast";
 import { ProfileBody, ProfileHeader, type SourceRequest } from "./profile-view";
@@ -47,26 +47,13 @@ function PageTabs({
 import { IncomingDialog, LogActivityDialog, ResetDialog } from "./dialogs";
 import type { ContactListItem, ContactState, User } from "./types";
 
-export function Workspace({ contactId }: { contactId: string }) {
-  const [viewerId, setViewerIdState] = useState("user_priya");
-  const [hydrated, setHydrated] = useState(false);
-
-  useEffect(() => {
-    const saved = localStorage.getItem("viewer");
-    if (saved) setViewerIdState(saved);
-    setRequestViewer(saved || "user_priya");
-    setHydrated(true);
-  }, []);
-
-  const setViewerId = useCallback((id: string) => {
-    localStorage.setItem("viewer", id);
-    setRequestViewer(id);
-    setViewerIdState(id);
-  }, []);
-
+export function Workspace({ contactId, viewerId }: { contactId: string; viewerId: string }) {
+  // Client-only: theme and relative times depend on the browser.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
   return (
-    <ViewerContext.Provider value={{ viewerId, setViewerId }}>
-      <ToastProvider>{hydrated ? <Shell contactId={contactId} /> : null}</ToastProvider>
+    <ViewerContext.Provider value={{ viewerId, setViewerId: () => {} }}>
+      <ToastProvider>{mounted ? <Shell contactId={contactId} /> : null}</ToastProvider>
     </ViewerContext.Provider>
   );
 }
@@ -250,7 +237,7 @@ function Sidebar({
       </div>
 
       <div className="space-y-3 border-t border-border p-3">
-        <ViewerSelect users={users} />
+        <Account users={users} />
         <div className="flex items-center justify-between">
           <ThemeToggle />
           <button
@@ -266,36 +253,29 @@ function Sidebar({
   );
 }
 
-function ViewerSelect({ users }: { users: User[] }) {
-  const { viewerId, setViewerId } = useViewer();
-  const { mutate } = useSWRConfig();
+async function signOut() {
+  await fetch("/api/auth", { method: "DELETE" });
+  window.location.replace("/login");
+}
+
+function Account({ users }: { users: User[] }) {
+  const { viewerId } = useViewer();
   const me = users.find((u) => u.id === viewerId);
   return (
-    <div>
-      <label htmlFor="viewer" className="mb-1 block text-[12px] text-subtle">
-        Signed in as
-      </label>
-      <div className="relative">
-        <select
-          id="viewer"
-          value={viewerId}
-          onChange={(e) => {
-            setViewerId(e.target.value);
-            mutate(() => true);
-          }}
-          className="h-9 w-full appearance-none rounded-md border border-border bg-surface pl-2.5 pr-8 text-[13px] font-medium text-text hover:bg-surface-2 focus:outline-none focus:ring-2 focus:ring-ring/30"
-        >
-          {users.map((u) => (
-            <option key={u.id} value={u.id}>
-              {u.name}
-            </option>
-          ))}
-        </select>
-        <svg className="pointer-events-none absolute right-2.5 top-3 size-3 text-subtle" viewBox="0 0 12 12" aria-hidden>
-          <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinecap="round" />
-        </svg>
+    <div className="flex items-center gap-2.5">
+      {me && <Avatar name={me.name} />}
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-[13px] font-medium text-text">{me?.name ?? " "}</p>
+        <p className="truncate text-[12px] text-subtle">{me?.role ?? " "}</p>
       </div>
-      {me && <p className="mt-1 truncate text-[12px] text-subtle">{me.role}</p>}
+      <button
+        onClick={signOut}
+        title="Sign out"
+        aria-label="Sign out"
+        className="flex size-7 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-text"
+      >
+        <LogOut className="size-3.5" />
+      </button>
     </div>
   );
 }

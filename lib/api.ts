@@ -11,8 +11,11 @@ export function fail(err: unknown, status = 400) {
   return json({ error: message }, status);
 }
 
+/** The signed-in teammate. Set by proxy.ts from the verified session cookie. */
 export function viewerOf(req: Request) {
-  return req.headers.get("x-viewer") || new URL(req.url).searchParams.get("viewer") || "user_priya";
+  const id = req.headers.get("x-viewer");
+  if (!id) throw new Error("Not signed in.");
+  return id;
 }
 
 /** Runs the agent for these contacts after the response is sent. */

@@ -9,23 +9,22 @@ export const ViewerContext = createContext<{ viewerId: string; setViewerId: (id:
 
 export const useViewer = () => useContext(ViewerContext);
 
-let currentViewer = "user_priya";
-export function setRequestViewer(id: string) {
-  currentViewer = id;
-}
 
 export async function api<T = unknown>(url: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const res = await fetch(url, {
     ...init,
     method: init?.method ?? (init?.json !== undefined ? "POST" : "GET"),
     headers: {
-      "x-viewer": currentViewer,
       ...(init?.json !== undefined ? { "Content-Type": "application/json" } : {}),
       ...init?.headers,
     },
     body: init?.json !== undefined ? JSON.stringify(init.json) : init?.body,
     cache: "no-store",
   });
+  if (res.status === 401) {
+    window.location.replace(`/login?next=${encodeURIComponent(window.location.pathname)}`);
+    throw new Error("Please sign in.");
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
   return data as T;

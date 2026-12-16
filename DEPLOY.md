@@ -60,6 +60,8 @@ The project folder is already a git repository with one commit (Git and Node.js 
      | `OPENROUTER_MODEL` | `nvidia/nemotron-3.5-super-vl:free` |
      | `OPENROUTER_FALLBACK_MODELS` | `google/gemma-4-31b-it:free,z-ai/glm-5.3:free` |
      | `OPENROUTER_REASONING_TOKENS` | `1500` |
+     | `DEMO_PASSWORD` | a password you choose; everyone signs in with it |
+     | `SESSION_SECRET` | any long random string (signs the sign-in cookie) |
 
 5. Click **Deploy**. The first build takes about 1–2 minutes. It succeeds even without a database, but **don't share the URL yet**: without Step 4 the data is not persistent.
 
@@ -117,5 +119,7 @@ git push
 | "Model provider returned 401" | The key is wrong or was revoked. Create a new one in Step 1. |
 | "Model provider returned 429" / "temporarily rate-limited upstream" | The free model's provider is overloaded (shared pool, not your account). Wait a minute and Retry, or put a different free model first in `OPENROUTER_MODEL`. |
 | "returned an empty response" | A reasoning model ran out of tokens while thinking. Lower `OPENROUTER_REASONING_TOKENS` (or set it to `0`), or switch model. |
+| Redirected to the sign-in page in a loop | `SESSION_SECRET` changed or is missing. Set it once and redeploy. |
+| An open tab errors right after a deploy | It reloads itself once onto the new version. If not, refresh. |
 | Data disappears between visits | `DATABASE_URL` isn't set. Redo Step 4 and redeploy. |
 | Build fails on Vercel | Open the deployment → **Build Logs** and check the first red line. Run `npm run build` locally to reproduce. |
