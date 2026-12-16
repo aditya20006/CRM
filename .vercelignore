@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.data
+.next
+.next-build
+node_modules
+.claude
+.vercel
+scripts
+*.tsbuildinfo
