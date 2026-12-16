@@ -10,3 +10,6 @@ next-env.d.ts
 npm-debug.log*
 .DS_Store
 .claude/
+
+.vercel
+.env*
