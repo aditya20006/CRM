@@ -294,11 +294,11 @@ export function NotesTab({
       <div className="mt-6">
         {!data ? (
           <Loading />
-        ) : data.notes.length === 0 ? (
-          <p className="text-[14px] text-subtle">No notes yet.</p>
+        ) : data.notes.filter((n) => n.text !== null).length === 0 ? (
+          <p className="text-[14px] text-subtle">You haven&apos;t written any notes about {firstName} yet.</p>
         ) : (
           <ul className="space-y-3">
-            {data.notes.map((n) => (
+            {data.notes.filter((n) => n.text !== null).map((n) => (
               <NoteItem
                 key={n.id}
                 note={n}
