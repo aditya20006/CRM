@@ -79,6 +79,7 @@ export const LlmEventSchema = z.object({
   start: z.string().regex(/^\d{4}-\d{2}-\d{2}/),
   end: z.string().regex(/^\d{4}-\d{2}-\d{2}/).nullish().catch(null),
   time: z.string().nullish().catch(null),
+  detail: z.string().nullish().catch(null),
   kind: z
     .string()
     .transform((v): EventKind => {
@@ -105,6 +106,8 @@ export interface CalEvent {
   end: string | null;
   /** Free text such as "10:00 CT", when stated. */
   time: string | null;
+  /** One sentence: what happened and why it matters to us. */
+  detail?: string | null;
   kind: EventKind;
   sources: string[];
   confidential?: boolean;

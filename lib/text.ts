@@ -12,6 +12,9 @@ export function cleanText(text: string) {
     .trim();
 }
 
+/** Words that reveal why someone is away; such details are dropped from "away" events. */
+export const PRIVATE_REASON = /daughter|son\b|wife|husband|partner|family|kid|child|baby|pregnan|wedding|funeral|medical|health|surgery|doctor|hospital|sick|ill\b|illness|therapy|personal|vacation|honeymoon|birthday|graduat|robotics/i;
+
 /** Neutral wording for an absence: the reason (family, health...) stays private. */
 export const awayTitle = (raw: string) =>
   /travel|flight|fly|flying|trip|conference|summit|on the road/i.test(raw) ? "Travelling" : "Out of office";

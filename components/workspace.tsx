@@ -111,7 +111,7 @@ function Shell({ contactId }: { contactId: string | null }) {
         <MobileContactBar contacts={boot?.contacts ?? []} activeId={contactId} onPick={(id) => router.push(id === "calendar" ? "/calendar" : `/contacts/${id}`)} />
         <div className={clsx("mx-auto w-full px-5 pb-16 pt-8 sm:px-8", contactId ? "max-w-3xl" : "max-w-5xl")}>
           {!contactId ? (
-            <CalendarView onOpenSources={setSources} />
+            <CalendarView />
           ) : error ? (
             <p className="text-[14px] text-danger">{error.message}</p>
           ) : !state ? (

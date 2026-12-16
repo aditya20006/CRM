@@ -35,6 +35,7 @@ EVENTS (the shared calendar)
 - kind "meeting": a call, workshop or review that is booked or firmly proposed with a date.
 - kind "deadline": a date the contact set or committed to ("summary by Thursday noon CT", "kickoff Jan 12").
 - start and end are YYYY-MM-DD (end only for multi-day ranges, inclusive). "time" only when stated, with timezone, e.g. "10:00 CT".
+- "detail": one plain sentence on what happened and why it matters to us, e.g. "Asked us not to schedule the production cutover that weekend." or "Elena committed to sending the signed SOW by this date." For "away", describe only the impact on our work, never the personal reason.
 - Skip vague ones with no resolvable date. Keep past events too: they explain history.
 
 CONFIDENTIALITY (weigh who was in the conversation)
@@ -65,7 +66,7 @@ const SECTIONS_GUIDE = `SECTIONS
 - changes: facts that changed over time (old -> new, when).
 - openQuestions: gaps worth clarifying on the next call, or unverified items. Sources optional.`;
 
-const EVENT_SHAPE = `{"title": string, "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"|null, "time": string|null, "kind": "away"|"meeting"|"deadline", "sources": string[], "confidential": boolean}`;
+const EVENT_SHAPE = `{"title": string, "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"|null, "time": string|null, "detail": string, "kind": "away"|"meeting"|"deadline", "sources": string[], "confidential": boolean}`;
 
 const CLAIM_SHAPE =`{"text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal", "confidential": boolean}`;
 

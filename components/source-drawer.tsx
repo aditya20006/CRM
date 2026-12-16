@@ -57,7 +57,7 @@ const TYPE = {
   note: { Icon: StickyNote, label: "Teammate note" },
 } as const;
 
-function SourceCard({ sourceRef, query }: { sourceRef: string; query: string }) {
+export function SourceCard({ sourceRef, query }: { sourceRef: string; query: string }) {
   const { viewerId } = useViewer();
   const { data, error } = useSWR<SourceDetail>(`/api/sources?ref=${encodeURIComponent(sourceRef)}&viewer=${viewerId}`, fetcher);
 

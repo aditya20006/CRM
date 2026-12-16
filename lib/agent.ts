@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { q, q1, type Row } from "./db";
-import { awayTitle, cleanText } from "./text";
+import { PRIVATE_REASON, awayTitle, cleanText } from "./text";
 import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Contact } from "./evidence";
 import { completeJson, llmConfigured } from "./llm";
 import { fullBuildPrompt, patchPrompt } from "./prompts";
@@ -175,8 +175,12 @@ function toEvent(raw: unknown, valid: Set<string>, id: string, version: number):
   if (title.length < 2) return null;
   // The reason for an absence is private (family, health...). Models don't always
   // follow that rule, so "away" titles are fixed wording, never model text.
-  if (e.kind === "away") title = awayTitle(e.title);
-  return { id, title, start, end, time: e.time?.trim() || null, kind: e.kind, sources, confidential: e.confidential, updatedIn: version };
+  let detail = e.detail ? cleanText(e.detail) : null;
+  if (e.kind === "away") {
+    title = awayTitle(e.title);
+    if (detail && PRIVATE_REASON.test(detail)) detail = null;
+  }
+  return { id, title, start, end, time: e.time?.trim() || null, detail, kind: e.kind, sources, confidential: e.confidential, updatedIn: version };
 }
 
 export const eventWhen = (e: { start: string; end: string | null; time: string | null }) =>

@@ -2,7 +2,13 @@ import { q, q1 } from "./db";
 import { describeRefs } from "./evidence";
 import { llmConfigured, modelName } from "./llm";
 import { SECTION_KEYS, type CalEvent, type Profile, type VersionDiff } from "./types";
-import { awayTitle, cleanText } from "./text";
+import { PRIVATE_REASON, awayTitle, cleanText } from "./text";
+
+/** Absences never reveal why (also for events saved before this rule existed). */
+const neutralAway = (e: CalEvent): CalEvent =>
+  e.kind === "away"
+    ? { ...e, title: awayTitle(e.title), detail: e.detail && !PRIVATE_REASON.test(e.detail) ? e.detail : null }
+    : e;
 
 export async function listContacts() {
   return q(
@@ -51,7 +57,7 @@ export async function contactState(contactId: string, viewerId: string) {
   if (profile) {
     // Confidential claims reach only teammates who were part of that conversation.
     for (const k of SECTION_KEYS) profile.sections[k] = profile.sections[k].filter((c) => !c.confidential || canSee(c.sources));
-    profile.events = (profile.events ?? []).filter((e) => !e.confidential || canSee(e.sources)).map((e) => (e.kind === "away" ? { ...e, title: awayTitle(e.title) } : e));
+    profile.events = (profile.events ?? []).filter((e) => !e.confidential || canSee(e.sources)).map(neutralAway);
   }
   let lastChange = null;
   if (lastVersion) {
@@ -187,7 +193,7 @@ export async function calendar(viewerId: string) {
   const all = rows.flatMap((r) =>
     (((r.data as Profile).events ?? []) as CalEvent[]).map((e) => ({
       ...e,
-      title: e.kind === "away" ? awayTitle(e.title) : e.title,
+      ...neutralAway(e),
       contactId: r.id,
       contactName: r.name,
       company: r.company,

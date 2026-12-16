@@ -2,12 +2,12 @@
 
 import clsx from "clsx";
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import useSWR from "swr";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { fetcher } from "@/lib/client";
 import { Button, IconButton, Spinner } from "./ui";
-import type { SourceRequest } from "./profile-view";
+import { SourceCard } from "./source-drawer";
 
 type Kind = "away" | "meeting" | "deadline";
 
@@ -17,6 +17,7 @@ interface CalItem {
   start: string;
   end: string | null;
   time: string | null;
+  detail?: string | null;
   kind: Kind;
   sources: string[];
   confidential?: boolean;
@@ -51,7 +52,7 @@ function formatRange(e: CalItem) {
   return `${a}${b}${e.time ? ` · ${e.time}` : ""}`;
 }
 
-export function CalendarView({ onOpenSources }: { onOpenSources: (req: SourceRequest) => void }) {
+export function CalendarView() {
   const { data, error } = useSWR<{ events: CalItem[] }>("/api/calendar", fetcher, { refreshInterval: 20000 });
   const [cursor, setCursor] = useState(() => {
     const now = new Date();
@@ -194,9 +195,7 @@ export function CalendarView({ onOpenSources }: { onOpenSources: (req: SourceReq
             </div>
           </div>
 
-          {selected && (
-            <EventDetail event={selected} onClose={() => setSelected(null)} onOpenSources={onOpenSources} />
-          )}
+          {selected && <EventDetail event={selected} onClose={() => setSelected(null)} />}
 
           <section className="mt-6">
             <h2 className="text-[15px] font-semibold text-text">Upcoming</h2>
@@ -207,10 +206,7 @@ export function CalendarView({ onOpenSources }: { onOpenSources: (req: SourceReq
                 {upcoming.map((e) => (
                   <li key={e.contactId + e.id}>
                     <button
-                      onClick={() => {
-                        setSelected(e);
-                        setCursor(new Date(parse(e.start).getFullYear(), parse(e.start).getMonth(), 1));
-                      }}
+                      onClick={() => setSelected(e)}
                       className="flex w-full items-start gap-3 px-4 py-3 text-left hover:bg-surface-2/60"
                     >
                       <span className={clsx("mt-1.5 size-2 shrink-0 rounded-full", KIND[e.kind].dot)} />
@@ -232,45 +228,69 @@ export function CalendarView({ onOpenSources }: { onOpenSources: (req: SourceReq
   );
 }
 
-function EventDetail({
-  event,
-  onClose,
-  onOpenSources,
-}: {
-  event: CalItem;
-  onClose: () => void;
-  onOpenSources: (req: SourceRequest) => void;
-}) {
+function EventDetail({ event, onClose }: { event: CalItem; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   const n = event.sources.length;
+  const query = `${event.title} ${event.detail ?? ""} ${event.time ?? ""}`;
   return (
-    <div className="mt-4 flex items-start gap-3 rounded-xl border border-border bg-surface px-5 py-4">
-      <span className={clsx("mt-2 size-2.5 shrink-0 rounded-full", KIND[event.kind].dot)} />
-      <div className="min-w-0 flex-1">
-        <p className="text-[12px] font-medium text-subtle">
-          {KIND[event.kind].label}
-          {event.confidential && <span className="text-warn"> · Confidential</span>}
-        </p>
-        <h3 className="mt-0.5 text-[16px] font-semibold text-text">{event.title}</h3>
-        <p className="mt-0.5 text-[14px] text-muted">{formatRange(event)}</p>
-        <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
-          <Link href={`/contacts/${event.contactId}`} className="font-medium text-accent hover:underline">
-            {event.contactName}, {event.company}
-          </Link>
-          {n > 0 && (
-            <button
-              onClick={() =>
-                onOpenSources({ title: `${event.title} · ${formatRange(event)}`, refs: event.sources, query: event.title })
-              }
-              className="font-medium text-muted underline decoration-border-strong underline-offset-2 hover:text-text"
-            >
-              {n} {n === 1 ? "source" : "sources"}
-            </button>
+    <div className="fixed inset-0 z-40 flex items-center justify-center p-4">
+      <button aria-label="Close" className="absolute inset-0 bg-overlay" onClick={onClose} />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={event.title}
+        className="relative flex max-h-[85dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-border bg-bg shadow-2xl"
+      >
+        <div className="flex items-start gap-3 border-b border-border bg-surface px-5 py-4">
+          <span className={clsx("mt-2 size-2.5 shrink-0 rounded-full", KIND[event.kind].dot)} />
+          <div className="min-w-0 flex-1">
+            <p className="text-[12px] font-medium text-subtle">
+              {KIND[event.kind].label} · {event.contactName}, {event.company}
+              {event.confidential && <span className="text-warn"> · Confidential</span>}
+            </p>
+            <h3 className="mt-0.5 text-[17px] font-semibold leading-snug text-text">{event.title}</h3>
+            <p className="mt-0.5 text-[14px] text-muted">{formatRange(event)}</p>
+          </div>
+          <IconButton label="Close" onClick={onClose} className="-mr-1.5">
+            <X className="size-4" />
+          </IconButton>
+        </div>
+
+        <div className="scroll-thin flex-1 space-y-4 overflow-y-auto p-5">
+          {event.detail && (
+            <section>
+              <h4 className="text-[12px] font-medium text-subtle">What happened</h4>
+              <p className="mt-1 text-[14px] leading-relaxed text-text">{event.detail}</p>
+            </section>
           )}
-        </p>
+          <section>
+            <h4 className="text-[12px] font-medium text-subtle">
+              {n ? `Where this comes from · ${n} ${n === 1 ? "source" : "sources"}` : "Where this comes from"}
+            </h4>
+            {n === 0 ? (
+              <p className="mt-1 text-[13px] text-muted">
+                It comes from a conversation you weren&apos;t part of, so the source isn&apos;t shown to you.
+              </p>
+            ) : (
+              <div className="mt-2 space-y-3">
+                {event.sources.map((ref) => (
+                  <SourceCard key={ref} sourceRef={ref} query={query} />
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        <div className="border-t border-border bg-surface px-5 py-3 text-right">
+          <Link href={`/contacts/${event.contactId}`} className="text-[13px] font-medium text-muted hover:text-text">
+            Open {event.contactName.split(" ")[0]}&apos;s profile
+          </Link>
+        </div>
       </div>
-      <IconButton label="Close" onClick={onClose} className="-mr-1.5">
-        <X className="size-4" />
-      </IconButton>
     </div>
   );
 }
