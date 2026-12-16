@@ -386,6 +386,11 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
           );
           if (!next) continue;
           if (!next.sources.length) next.sources = before.sources;
+          // A claim rewritten because of a new teammate note must cite that note,
+          // so deleting the note later re-checks the claim.
+          const newNotes = [...evidence.refs].filter((r) => insightIds.includes(r));
+          if (next.text !== before.text && newNotes.length && !next.sources.some((s) => evidence.refs.has(s)))
+            next.sources = [...next.sources, ...newNotes];
           if (next.text === before.text && next.sources.join() === before.sources.join()) continue;
           profile.sections[hit.section][hit.index] = next;
           diff.updated.push({ section: hit.section, before: before.text, after: next.text });
