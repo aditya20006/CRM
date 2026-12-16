@@ -1,11 +1,19 @@
-import { fail, json, viewerOf } from "@/lib/api";
-import { calendar } from "@/lib/queries";
+import { fail, json, scheduleParallel, viewerOf } from "@/lib/api";
+import { calendar, shouldProcess } from "@/lib/queries";
+import { q } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 export async function GET(req: Request) {
   try {
-    return json(await calendar(viewerOf(req)));
+    const viewer = viewerOf(req);
+    // Profiles are built on demand; the calendar needs all of them, so start any that are missing.
+    const ids = (await q(`SELECT id FROM contacts`)).map((r) => r.id as string);
+    const todo: string[] = [];
+    for (const id of ids) if (await shouldProcess(id)) todo.push(id);
+    scheduleParallel(todo);
+    return json(await calendar(viewer));
   } catch (err) {
     return fail(err, 500);
   }

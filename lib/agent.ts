@@ -43,6 +43,9 @@ async function extendLock(contactId: string, token: string) {
   );
 }
 
+/** Another worker took over this contact (our lock expired). Not a failure: it finishes the job. */
+class LockLost extends Error {}
+
 async function releaseLock(contactId: string, token: string) {
   await q(`UPDATE profiles SET lock_token = NULL, lock_until = NULL WHERE contact_id = $1 AND lock_token = $2`, [
     contactId,
@@ -207,7 +210,7 @@ async function saveVersion(args: {
      WHERE contact_id = $1 AND lock_token = $4 RETURNING version`,
     [args.contactId, JSON.stringify(args.profile), args.version, args.token],
   );
-  if (!updated) throw new Error("Lost the profile lock while saving; the update will be retried.");
+  if (!updated) throw new LockLost("Another worker took over this profile.");
   await q(
     `INSERT INTO profile_versions (contact_id, version, data, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
@@ -575,6 +578,9 @@ export async function processContact(contactId: string, opts: { debounceMs?: num
   const token = randomUUID();
   try {
     if (!(await acquireLock(contactId, token))) return;
+    // Model calls can be slow and are retried; keep the lock alive while we work
+    // so no one else starts the same build. If this process dies, it still expires.
+    const heartbeat = setInterval(() => void extendLock(contactId, token).catch(() => {}), 30_000);
     try {
       await sleep(opts.debounceMs ?? 1200);
       const contact = await getContact(contactId);
@@ -602,6 +608,7 @@ export async function processContact(contactId: string, opts: { debounceMs?: num
           if (needsBuild) await fullBuild(contact, token, row.version, changes);
           else await incrementalUpdate(contact, token, row, changes);
         } catch (err) {
+          if (err instanceof LockLost) throw err;
           const message = (err as Error).message || "Unknown error";
           await markChanges(
             changes.map((c) => c.id),
@@ -614,9 +621,15 @@ export async function processContact(contactId: string, opts: { debounceMs?: num
         await extendLock(contactId, token);
       }
     } finally {
+      clearInterval(heartbeat);
       await releaseLock(contactId, token);
     }
   } catch (err) {
+    if (err instanceof LockLost) {
+      // Leave the queue as it is: the new lock holder picks it up.
+      console.warn(`[agent] ${contactId}: ${err.message}`);
+      return;
+    }
     const message = (err as Error).message || "Unknown error";
     console.error(`[agent] ${contactId}: ${message}`);
     await q(`UPDATE profiles SET last_error = $2, last_error_at = now() WHERE contact_id = $1`, [contactId, message]);

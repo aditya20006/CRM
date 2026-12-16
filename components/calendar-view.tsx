@@ -53,7 +53,9 @@ function formatRange(e: CalItem) {
 }
 
 export function CalendarView() {
-  const { data, error } = useSWR<{ events: CalItem[] }>("/api/calendar", fetcher, { refreshInterval: 20000 });
+  const { data, error } = useSWR<{ events: CalItem[]; building: number; failed: string[] }>("/api/calendar", fetcher, {
+    refreshInterval: (d) => (d?.building ? 3000 : 20000),
+  });
   const [cursor, setCursor] = useState(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -131,6 +133,20 @@ export function CalendarView() {
           ))}
         </div>
       </div>
+
+      {data && data.building > 0 && (
+        <p className="mt-4 flex items-center gap-2 rounded-lg border border-border bg-surface px-4 py-2.5 text-[13px] text-muted">
+          <Spinner className="size-3.5" />
+          Reading emails and meetings for {data.building} {data.building === 1 ? "contact" : "contacts"}. Entries appear here as
+          each one finishes, usually within a minute or two.
+        </p>
+      )}
+
+      {data && data.failed.length > 0 && (
+        <p className="mt-4 rounded-lg border border-border bg-warn-soft px-4 py-2.5 text-[13px] text-warn">
+          Couldn&apos;t read the latest activity for {data.failed.join(", ")}. Open the contact and choose Try again.
+        </p>
+      )}
 
       {error ? (
         <p className="mt-6 text-[14px] text-danger">{error.message}</p>

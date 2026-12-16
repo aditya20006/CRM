@@ -204,5 +204,14 @@ export async function calendar(viewerId: string) {
     .filter((e) => !e.confidential || e.sources.some((s) => info[s]?.accessible))
     .map((e) => ({ ...e, sources: e.sources.filter((s) => info[s]?.accessible) }))
     .sort((a, b) => a.start.localeCompare(b.start));
-  return { events };
+  const pending = await q(
+    `SELECT c.id FROM contacts c JOIN profiles p ON p.contact_id = c.id
+     WHERE (p.data IS NULL AND p.last_error IS NULL) OR (p.lock_until IS NOT NULL AND p.lock_until > now())
+        OR EXISTS (SELECT 1 FROM changes ch WHERE ch.contact_id = c.id AND ch.status IN ('pending','processing'))`,
+  );
+  const failed = await q(
+    `SELECT c.name FROM contacts c JOIN profiles p ON p.contact_id = c.id
+     WHERE p.last_error IS NOT NULL AND (p.lock_until IS NULL OR p.lock_until < now())`,
+  );
+  return { events, building: pending.length, failed: failed.map((r) => r.name as string) };
 }

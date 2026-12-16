@@ -18,6 +18,13 @@ export function viewerOf(req: Request) {
   return id;
 }
 
+/** Builds several contacts side by side after the response is sent (used after a reset). */
+export function scheduleParallel(contactIds: string[]) {
+  const unique = [...new Set(contactIds)];
+  if (!unique.length) return;
+  after(() => Promise.allSettled(unique.map((id) => processContact(id))));
+}
+
 /** Runs the agent for these contacts after the response is sent. */
 export function schedule(contactIds: string[], debounceMs?: number) {
   const unique = [...new Set(contactIds)];
