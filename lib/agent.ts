@@ -1,16 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { q, q1, type Row } from "./db";
-import { cleanText } from "./text";
+import { awayTitle, cleanText } from "./text";
 import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Contact } from "./evidence";
 import { completeJson, llmConfigured } from "./llm";
 import { fullBuildPrompt, patchPrompt } from "./prompts";
 import { NOISE_LABEL } from "./clean";
 import {
   LlmClaimSchema,
+  LlmEventSchema,
   LlmFullSchema,
   LlmOpSchema,
   LlmPatchSchema,
   SECTION_KEYS,
+  type CalEvent,
   type Claim,
   type Profile,
   type SectionKey,
@@ -77,6 +79,7 @@ function emptyProfile(): Profile {
     summary: { text: "", sources: [], updatedIn: 0 },
     sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, []])) as unknown as Record<SectionKey, Claim[]>,
     nextId: 1,
+    events: [],
   };
 }
 
@@ -130,6 +133,13 @@ function renderProfileForPatch(p: Profile) {
       );
     }
   }
+  lines.push("## events");
+  if (!p.events?.length) lines.push("(none)");
+  for (const e of p.events ?? []) {
+    lines.push(
+      `[${e.id}] ${e.kind} "${e.title}" ${eventWhen(e)}${e.confidential ? " (CONFIDENTIAL)" : ""} (sources: ${e.sources.join(", ")})`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -141,8 +151,38 @@ function findClaim(p: Profile, id: string): { section: SectionKey; index: number
   return null;
 }
 
-const emptyDiff = (): VersionDiff => ({ added: [], updated: [], removed: [], summaryChanged: false });
-const diffSize = (d: VersionDiff) => d.added.length + d.updated.length + d.removed.length + (d.summaryChanged ? 1 : 0);
+const emptyDiff = (): VersionDiff => ({ added: [], updated: [], removed: [], summaryChanged: false, eventsAdded: [], eventsRemoved: [] });
+const diffSize = (d: VersionDiff) =>
+  d.added.length +
+  d.updated.length +
+  d.removed.length +
+  (d.eventsAdded?.length ?? 0) +
+  (d.eventsRemoved?.length ?? 0) +
+  (d.summaryChanged ? 1 : 0);
+
+/** Grounded calendar item, or null when it has no valid source or date. */
+function toEvent(raw: unknown, valid: Set<string>, id: string, version: number): CalEvent | null {
+  const parsed = LlmEventSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const e = parsed.data;
+  const sources = [...new Set(e.sources.filter((s) => valid.has(s)))];
+  if (!sources.length) return null;
+  const start = e.start.slice(0, 10);
+  let end = e.end ? e.end.slice(0, 10) : null;
+  if (Number.isNaN(Date.parse(start)) || (end && Number.isNaN(Date.parse(end)))) return null;
+  if (end && end <= start) end = null;
+  let title = cleanText(e.title);
+  if (title.length < 2) return null;
+  // The reason for an absence is private (family, health...). Models don't always
+  // follow that rule, so "away" titles are fixed wording, never model text.
+  if (e.kind === "away") title = awayTitle(e.title);
+  return { id, title, start, end, time: e.time?.trim() || null, kind: e.kind, sources, confidential: e.confidential, updatedIn: version };
+}
+
+export const eventWhen = (e: { start: string; end: string | null; time: string | null }) =>
+  `${e.start}${e.end ? ` to ${e.end}` : ""}${e.time ? ` ${e.time}` : ""}`;
+
+const eventRestricted = (e: CalEvent) => (e.confidential ? { restricted: e.sources } : {});
 
 async function saveVersion(args: {
   contactId: string;
@@ -213,6 +253,14 @@ async function fullBuild(contact: Contact, token: string, currentVersion: number
         profile.sections[key].push(claim);
         profile.nextId++;
       }
+    }
+  }
+  profile.events = [];
+  for (const raw of result.value.events ?? []) {
+    const ev = toEvent(raw, evidence.refs, `e${profile.nextId}`, version);
+    if (ev && !profile.events.some((x) => x.start === ev.start && x.title.toLowerCase() === ev.title.toLowerCase())) {
+      profile.events.push(ev);
+      profile.nextId++;
     }
   }
   profile.summary = {
@@ -332,6 +380,14 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
         return true;
       });
     }
+    profile.events = (profile.events ?? []).filter((e) => {
+      if (!e.sources.some((s) => del.has(s))) return true;
+      e.sources = e.sources.filter((s) => !del.has(s));
+      citationsDropped++;
+      if (e.sources.length) return true;
+      diff.eventsRemoved!.push({ title: e.title, when: eventWhen(e), reason: "Its only source, a teammate note, was deleted.", ...(e.confidential ? { restricted: deletedIds } : {}) });
+      return false;
+    });
     const before = profile.summary.sources.length;
     profile.summary.sources = profile.summary.sources.filter((s) => !del.has(s));
     citationsDropped += before - profile.summary.sources.length;
@@ -402,6 +458,19 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
           if (next.text === before.text && next.sources.join() === before.sources.join()) continue;
           profile.sections[hit.section][hit.index] = next;
           diff.updated.push({ section: hit.section, before: before.text, after: next.text, ...restrictedOf(before, next) });
+        } else if (op.op === "add_event") {
+          const ev = toEvent(op.event, valid, `e${profile.nextId}`, version);
+          if (!ev) continue;
+          profile.events ??= [];
+          if (profile.events.some((x) => x.start === ev.start && x.title.toLowerCase() === ev.title.toLowerCase())) continue;
+          profile.events.push(ev);
+          profile.nextId++;
+          diff.eventsAdded!.push({ title: ev.title, when: eventWhen(ev), ...eventRestricted(ev) });
+        } else if (op.op === "remove_event") {
+          const i = (profile.events ?? []).findIndex((x) => x.id === op.id);
+          if (i === -1) continue;
+          const [gone] = profile.events!.splice(i, 1);
+          diff.eventsRemoved!.push({ title: gone.title, when: eventWhen(gone), reason: cleanText(op.reason) || "No longer accurate.", ...eventRestricted(gone) });
         } else if (op.op === "remove") {
           const hit = findClaim(profile, op.id);
           if (!hit) continue;

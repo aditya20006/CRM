@@ -6,13 +6,14 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { useTheme } from "next-themes";
-import { CircleAlert, Inbox, LogOut, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { CalendarDays, CircleAlert, Inbox, LogOut, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
 import { ViewerContext, fetcher, useViewer } from "@/lib/client";
 import { Avatar, Spinner } from "./ui";
 import { ToastProvider } from "./toast";
 import { ProfileBody, ProfileHeader, type SourceRequest } from "./profile-view";
 import { HistoryTab, NotesTab } from "./contact-tabs";
 import { SourceDrawer } from "./source-drawer";
+import { CalendarView } from "./calendar-view";
 
 type PageTab = "profile" | "history" | "notes";
 
@@ -47,7 +48,7 @@ function PageTabs({
 import { IncomingDialog, LogActivityDialog, ResetDialog } from "./dialogs";
 import type { ContactListItem, ContactState, User } from "./types";
 
-export function Workspace({ contactId, viewerId }: { contactId: string; viewerId: string }) {
+export function Workspace({ contactId, viewerId }: { contactId: string | null; viewerId: string }) {
   // Client-only: theme and relative times depend on the browser.
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
@@ -58,7 +59,7 @@ export function Workspace({ contactId, viewerId }: { contactId: string; viewerId
   );
 }
 
-function Shell({ contactId }: { contactId: string }) {
+function Shell({ contactId }: { contactId: string | null }) {
   const router = useRouter();
   const { mutate: globalMutate } = useSWRConfig();
   const [tab, setTab] = useState<PageTab>("profile");
@@ -72,7 +73,7 @@ function Shell({ contactId }: { contactId: string }) {
     fetcher,
     { refreshInterval: (d) => (d?.contacts.some((c) => c.locked || c.queued > 0) ? 2500 : 20000) },
   );
-  const { data: state, error, mutate } = useSWR<ContactState>(`/api/contacts/${contactId}`, fetcher, {
+  const { data: state, error, mutate } = useSWR<ContactState>(contactId ? `/api/contacts/${contactId}` : null, fetcher, {
     refreshInterval: (d) => (!d || d.status.working || d.status.pending > 0 ? 1500 : 15000),
   });
   const { data: incoming, mutate: mutateIncoming } = useSWR<{ events: { appliedAt: string | null }[] }>(
@@ -107,9 +108,11 @@ function Shell({ contactId }: { contactId: string }) {
       />
 
       <main className="scroll-thin min-w-0 flex-1 overflow-y-auto">
-        <MobileContactBar contacts={boot?.contacts ?? []} activeId={contactId} onPick={(id) => router.push(`/contacts/${id}`)} />
-        <div className="mx-auto w-full max-w-3xl px-5 pb-16 pt-8 sm:px-8">
-          {error ? (
+        <MobileContactBar contacts={boot?.contacts ?? []} activeId={contactId} onPick={(id) => router.push(id === "calendar" ? "/calendar" : `/contacts/${id}`)} />
+        <div className={clsx("mx-auto w-full px-5 pb-16 pt-8 sm:px-8", contactId ? "max-w-3xl" : "max-w-5xl")}>
+          {!contactId ? (
+            <CalendarView onOpenSources={setSources} />
+          ) : error ? (
             <p className="text-[14px] text-danger">{error.message}</p>
           ) : !state ? (
             <p className="flex items-center gap-2 text-[14px] text-muted">
@@ -180,7 +183,7 @@ function Sidebar({
 }: {
   contacts: ContactListItem[];
   users: User[];
-  activeId: string;
+  activeId: string | null;
   unsynced: number;
   onOpenIncoming: () => void;
   onReset: () => void;
@@ -234,6 +237,17 @@ function Sidebar({
             <span className="rounded-full bg-surface-2 px-1.5 text-[11px] font-semibold text-text ring-1 ring-border">{unsynced}</span>
           )}
         </button>
+        <Link
+          href="/calendar"
+          aria-current={activeId === null ? "page" : undefined}
+          className={clsx(
+            "mt-0.5 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors",
+            activeId === null ? "bg-surface-2 text-text" : "text-muted hover:bg-surface-2/70 hover:text-text",
+          )}
+        >
+          <CalendarDays className="size-4" />
+          Calendar
+        </Link>
       </div>
 
       <div className="space-y-3 border-t border-border p-3">
@@ -315,7 +329,7 @@ function MobileContactBar({
   onPick,
 }: {
   contacts: ContactListItem[];
-  activeId: string;
+  activeId: string | null;
   onPick: (id: string) => void;
 }) {
   return (
@@ -323,7 +337,7 @@ function MobileContactBar({
       <span className="flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-bold text-primary-fg">V</span>
       <select
         aria-label="Contact"
-        value={activeId}
+        value={activeId ?? "calendar"}
         onChange={(e) => onPick(e.target.value)}
         className="h-8 flex-1 rounded-md border border-border bg-surface px-2 text-[13px] text-text"
       >
@@ -332,6 +346,7 @@ function MobileContactBar({
             {c.name} · {c.company}
           </option>
         ))}
+        <option value="calendar">Calendar</option>
       </select>
     </div>
   );

@@ -18,6 +18,7 @@ const nextConfig: NextConfig = {
       { source: "/", headers: noStore },
       { source: "/login", headers: noStore },
       { source: "/contacts/:path*", headers: noStore },
+      { source: "/calendar", headers: noStore },
       { source: "/api/:path*", headers: noStore },
     ];
   },

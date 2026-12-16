@@ -67,7 +67,7 @@ function VersionCard({ v }: { v: VersionRow }) {
   const isBuild = v.mode === "build";
   const [open, setOpen] = useState(!isBuild);
   const d = v.diff;
-  const count = d ? d.added.length + d.updated.length + d.removed.length : 0;
+  const count = d ? d.added.length + d.updated.length + d.removed.length + (d.eventsAdded?.length ?? 0) + (d.eventsRemoved?.length ?? 0) : 0;
 
   return (
     <li className="rounded-xl border border-border bg-surface px-5 py-4">
@@ -120,6 +120,19 @@ function VersionCard({ v }: { v: VersionRow }) {
                   </span>
                 </DiffItem>
               ))}
+              {(d.eventsAdded ?? []).map((e, i) => (
+                <DiffItem key={`ea${i}`} tone="added" label="Calendar">
+                  {e.title} <span className="text-muted">· {e.when}</span>
+                </DiffItem>
+              ))}
+              {(d.eventsRemoved ?? []).map((e, i) => (
+                <DiffItem key={`er${i}`} tone="removed" label="Calendar">
+                  <span className="block text-muted line-through decoration-border-strong">
+                    {e.title} · {e.when}
+                  </span>
+                  {e.reason && <span className="mt-1 block text-[13px] text-subtle">{e.reason}</span>}
+                </DiffItem>
+              ))}
               {d.removed.map((r, i) => (
                 <DiffItem key={`r${i}`} tone="removed" section={r.section}>
                   <span className="block text-muted line-through decoration-border-strong">{r.text}</span>
@@ -148,10 +161,12 @@ const TONE = {
 function DiffItem({
   tone,
   section,
+  label,
   children,
 }: {
   tone: keyof typeof TONE;
-  section: keyof typeof SECTION_META;
+  section?: keyof typeof SECTION_META;
+  label?: string;
   children: React.ReactNode;
 }) {
   const t = TONE[tone];
@@ -159,7 +174,7 @@ function DiffItem({
     <li className="text-[14px] leading-relaxed text-text">
       <p className="mb-1 flex items-center gap-2 text-[12px]">
         <span className={clsx("rounded px-1.5 py-0.5 font-semibold", t.cls)}>{t.label}</span>
-        <span className="text-subtle">{SECTION_META[section]?.title ?? section}</span>
+        <span className="text-subtle">{label ?? (section ? SECTION_META[section]?.title ?? section : "")}</span>
       </p>
       {children}
     </li>

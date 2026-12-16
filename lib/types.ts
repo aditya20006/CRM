@@ -70,9 +70,51 @@ export type LlmClaim = z.infer<typeof LlmClaimSchema>;
 
 const sectionArray = z.array(z.unknown()).catch([]).default([]);
 
+export const EVENT_KINDS = ["away", "meeting", "deadline"] as const;
+export type EventKind = (typeof EVENT_KINDS)[number];
+
+/** A dated thing to plan around: the contact is away, a meeting is booked, or a deadline they set. */
+export const LlmEventSchema = z.object({
+  title: z.string().min(2),
+  start: z.string().regex(/^\d{4}-\d{2}-\d{2}/),
+  end: z.string().regex(/^\d{4}-\d{2}-\d{2}/).nullish().catch(null),
+  time: z.string().nullish().catch(null),
+  kind: z
+    .string()
+    .transform((v): EventKind => {
+      const s = v.toLowerCase();
+      if (/away|unavail|ooo|out|travel|leave|holiday|block/.test(s)) return "away";
+      if (/dead|due/.test(s)) return "deadline";
+      return "meeting";
+    })
+    .catch("meeting" as EventKind),
+  sources: sourcesSchema.default([]),
+  confidential: z
+    .unknown()
+    .transform((v) => v === true || String(v).toLowerCase() === "true")
+    .catch(false)
+    .default(false),
+});
+
+export interface CalEvent {
+  id: string;
+  title: string;
+  /** YYYY-MM-DD */
+  start: string;
+  /** YYYY-MM-DD, inclusive; null for a single day. */
+  end: string | null;
+  /** Free text such as "10:00 CT", when stated. */
+  time: string | null;
+  kind: EventKind;
+  sources: string[];
+  confidential?: boolean;
+  updatedIn: number;
+}
+
 export const LlmFullSchema = z.object({
   summary: z.object({ text: z.string().min(10), sources: sourcesSchema.default([]) }),
   sections: z.object(Object.fromEntries(SECTION_KEYS.map((k) => [k, sectionArray])) as Record<SectionKey, typeof sectionArray>),
+  events: z.array(z.unknown()).catch([]).default([]),
 });
 
 export const LlmPatchSchema = z.object({
@@ -85,6 +127,8 @@ export const LlmOpSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("add"), section: z.enum(SECTION_KEYS), claim: LlmClaimSchema }),
   z.object({ op: z.literal("update"), id: z.string(), claim: LlmClaimSchema }),
   z.object({ op: z.literal("remove"), id: z.string(), reason: z.string().catch("").default("") }),
+  z.object({ op: z.literal("add_event"), event: LlmEventSchema }),
+  z.object({ op: z.literal("remove_event"), id: z.string(), reason: z.string().catch("").default("") }),
 ]);
 
 export interface Claim {
@@ -109,12 +153,17 @@ export interface Profile {
   summary: { text: string; sources: string[]; updatedIn: number };
   sections: Record<SectionKey, Claim[]>;
   nextId: number;
+  /** Calendar items. Older profiles may not have them yet. */
+  events?: CalEvent[];
 }
 
 export interface VersionDiff {
   added: ({ section: SectionKey; text: string } & Restricted)[];
   updated: ({ section: SectionKey; before: string; after: string } & Restricted)[];
   removed: ({ section: SectionKey; text: string; reason: string } & Restricted)[];
+  /** Calendar changes; absent on older versions. */
+  eventsAdded?: ({ title: string; when: string } & Restricted)[];
+  eventsRemoved?: ({ title: string; when: string; reason: string } & Restricted)[];
   summaryChanged: boolean;
 }
 

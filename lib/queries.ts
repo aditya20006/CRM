@@ -1,8 +1,8 @@
 import { q, q1 } from "./db";
 import { describeRefs } from "./evidence";
 import { llmConfigured, modelName } from "./llm";
-import { SECTION_KEYS, type Profile, type VersionDiff } from "./types";
-import { cleanText } from "./text";
+import { SECTION_KEYS, type CalEvent, type Profile, type VersionDiff } from "./types";
+import { awayTitle, cleanText } from "./text";
 
 export async function listContacts() {
   return q(
@@ -39,6 +39,7 @@ export async function contactState(contactId: string, viewerId: string) {
         c.text = cleanText(c.text);
         c.sources.forEach((r) => refs.add(r));
       });
+    (profile.events ?? []).forEach((e) => e.sources.forEach((r) => refs.add(r)));
   }
   const lastVersion = await q1(
     `SELECT summary, created_at, mode, diff FROM profile_versions WHERE contact_id = $1 AND data IS NOT NULL ORDER BY id DESC LIMIT 1`,
@@ -50,6 +51,7 @@ export async function contactState(contactId: string, viewerId: string) {
   if (profile) {
     // Confidential claims reach only teammates who were part of that conversation.
     for (const k of SECTION_KEYS) profile.sections[k] = profile.sections[k].filter((c) => !c.confidential || canSee(c.sources));
+    profile.events = (profile.events ?? []).filter((e) => !e.confidential || canSee(e.sources)).map((e) => (e.kind === "away" ? { ...e, title: awayTitle(e.title) } : e));
   }
   let lastChange = null;
   if (lastVersion) {
@@ -97,7 +99,9 @@ export async function shouldProcess(contactId: string) {
 
 function restrictedRefs(diff: VersionDiff | null | undefined) {
   if (!diff) return [];
-  return [...diff.added, ...diff.updated, ...diff.removed].flatMap((e) => e.restricted ?? []);
+  return [...diff.added, ...diff.updated, ...diff.removed, ...(diff.eventsAdded ?? []), ...(diff.eventsRemoved ?? [])].flatMap(
+    (e) => e.restricted ?? [],
+  );
 }
 
 /** Drops history entries about confidential claims the viewer may not see. */
@@ -109,8 +113,11 @@ function redactDiff(diff: VersionDiff | null | undefined, canSee: (refs: string[
     added: diff.added.filter(ok),
     updated: diff.updated.filter(ok),
     removed: diff.removed.filter(ok),
+    eventsAdded: (diff.eventsAdded ?? []).filter(ok),
+    eventsRemoved: (diff.eventsRemoved ?? []).filter(ok),
   };
-  const size = (d: VersionDiff) => d.added.length + d.updated.length + d.removed.length;
+  const size = (d: VersionDiff) =>
+    d.added.length + d.updated.length + d.removed.length + (d.eventsAdded?.length ?? 0) + (d.eventsRemoved?.length ?? 0);
   return { diff: next, hidden: size(diff) - size(next) };
 }
 
@@ -169,4 +176,27 @@ export async function notesFor(contactId: string, viewerId: string) {
     edited: r.edited,
     mine: r.user_id === viewerId,
   }));
+}
+
+/** Every contact's calendar items the viewer may see, for the shared calendar. */
+export async function calendar(viewerId: string) {
+  const rows = await q(
+    `SELECT c.id, c.name, c.company, p.data FROM contacts c JOIN profiles p ON p.contact_id = c.id
+     WHERE p.data IS NOT NULL ORDER BY c.sort`,
+  );
+  const all = rows.flatMap((r) =>
+    (((r.data as Profile).events ?? []) as CalEvent[]).map((e) => ({
+      ...e,
+      title: e.kind === "away" ? awayTitle(e.title) : e.title,
+      contactId: r.id,
+      contactName: r.name,
+      company: r.company,
+    })),
+  );
+  const info = await describeRefs([...new Set(all.flatMap((e) => e.sources))], viewerId);
+  const events = all
+    .filter((e) => !e.confidential || e.sources.some((s) => info[s]?.accessible))
+    .map((e) => ({ ...e, sources: e.sources.filter((s) => info[s]?.accessible) }))
+    .sort((a, b) => a.start.localeCompare(b.start));
+  return { events };
 }

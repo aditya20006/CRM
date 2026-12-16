@@ -23,6 +23,20 @@ PRECEDENCE WHEN SOURCES CONFLICT
 3. Newer evidence beats older evidence. Keep only the current value in the main sections and record the shift in "changes" (old -> new, with when and why).
 4. Speculation or rumor (e.g. "might be leaving") is never a fact. At most, list it in openQuestions phrased as unverified; usually omit it.
 
+READ FOR CONTEXT, NOT KEYWORDS
+- Ask what each statement is FOR. "I'm flying to Austin for my daughter's finals, don't schedule the cutover that weekend" is a scheduling constraint, not a personality trait. The useful fact is "away Oct 9-11"; the reason is private.
+- Logistics are calendar items, never profile claims: trips, travel, out-of-office windows, holidays, blocked dates, one meeting's time, a single deadline. Put them in "events" instead. Do not also repeat them in personal, communication or changes.
+- Only a lasting pattern belongs in the profile, e.g. "no calls before 10am CT" or "in the office Tuesdays and Wednesdays" (communication).
+- "personal" is for lasting rapport facts the contact volunteered and would be glad to have remembered (hometown, a sports team, a hobby). Never the reason for an absence, never family events or travel, never anything sensitive. When in doubt, leave it out.
+- Resolve relative dates ("next Tuesday", "the week of the 11th", "after the holidays") against the date of the email or meeting they appear in, not today.
+
+EVENTS (the shared calendar)
+- kind "away": when the contact is unavailable or travelling. Title is neutral and short, e.g. "Out of office", "Travelling", "Limited availability". Never include the personal reason.
+- kind "meeting": a call, workshop or review that is booked or firmly proposed with a date.
+- kind "deadline": a date the contact set or committed to ("summary by Thursday noon CT", "kickoff Jan 12").
+- start and end are YYYY-MM-DD (end only for multi-day ranges, inclusive). "time" only when stated, with timezone, e.g. "10:00 CT".
+- Skip vague ones with no resolvable date. Keep past events too: they explain history.
+
 CONFIDENTIALITY (weigh who was in the conversation)
 - Each email shows From/To/Cc and each meeting its invitees. Only those people heard it.
 - Set "confidential": true when the claim (a) is about one of OUR teammates (criticism of them, wanting them added to or removed from calls, complaints about them), (b) was said in confidence ("between us", "off the record", "don't share", "just for you"), or (c) came through a private one-to-one channel and would embarrass or hurt someone if forwarded.
@@ -47,11 +61,13 @@ const SECTIONS_GUIDE = `SECTIONS
 - goals: goals, priorities, initiatives, success metrics.
 - concerns: concerns, risks, pain points, objections, deal blockers.
 - communication: how they like to communicate and work (format, timing, meeting rules, tone, what annoys them).
-- personal: personal or rapport details only when clearly stated (location, life events, interests). Usually short or empty.
+- personal: lasting rapport details the contact volunteered (where they are based, interests). Usually short or empty. No trips, family events or absences: those are events.
 - changes: facts that changed over time (old -> new, when).
 - openQuestions: gaps worth clarifying on the next call, or unverified items. Sources optional.`;
 
-const CLAIM_SHAPE = `{"text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal", "confidential": boolean}`;
+const EVENT_SHAPE = `{"title": string, "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"|null, "time": string|null, "kind": "away"|"meeting"|"deadline", "sources": string[], "confidential": boolean}`;
+
+const CLAIM_SHAPE =`{"text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal", "confidential": boolean}`;
 
 export function fullBuildPrompt(contact: Contact, today: string, evidence: string) {
   const system = `${RULES(contact, today)}
@@ -61,8 +77,10 @@ ${SECTIONS_GUIDE}
 OUTPUT
 Return ONLY a JSON object:
 {"summary": {"text": string (2-3 sentences: who they are, what they care about now, how to engage), "sources": string[]},
- "sections": {"role": [Claim], "relationships": [Claim], "goals": [Claim], "concerns": [Claim], "communication": [Claim], "personal": [Claim], "changes": [Claim], "openQuestions": [Claim]}}
+ "sections": {"role": [Claim], "relationships": [Claim], "goals": [Claim], "concerns": [Claim], "communication": [Claim], "personal": [Claim], "changes": [Claim], "openQuestions": [Claim]},
+ "events": [Event]}
 where Claim = ${CLAIM_SHAPE}
+and Event = ${EVENT_SHAPE}
 Aim for the 3-7 most useful claims per section; fewer is fine.`;
   const user = `EVIDENCE FOR ${contact.name.toUpperCase()}\n\n${evidence}`;
   return { system, user };
@@ -88,8 +106,12 @@ Return ONLY a JSON object:
  "summary": {"text": string, "sources": string[]} | null,
  "ops": [ {"op": "add", "section": "role"|"relationships"|"goals"|"concerns"|"communication"|"personal"|"changes"|"openQuestions", "claim": Claim}
         | {"op": "update", "id": "c12", "claim": Claim}
-        | {"op": "remove", "id": "c7", "reason": string} ]}
-where Claim = ${CLAIM_SHAPE}`;
+        | {"op": "remove", "id": "c7", "reason": string}
+        | {"op": "add_event", "event": Event}
+        | {"op": "remove_event", "id": "e3", "reason": string} ]}
+where Claim = ${CLAIM_SHAPE}
+and Event = ${EVENT_SHAPE}
+To change an event (new date, cancelled), remove it and add the corrected one.`;
   const user = `CURRENT PROFILE\n${currentProfile}\n\nNEW OR CHANGED EVIDENCE\n${newEvidence}${
     notes.length ? `\n\nCONTEXT\n${notes.map((n) => `- ${n}`).join("\n")}` : ""
   }`;
