@@ -179,6 +179,15 @@ function toEvent(raw: unknown, valid: Set<string>, id: string, version: number):
   // The reason for an absence is private (family, health...). Models don't always
   // follow that rule, so "away" titles are fixed wording, never model text.
   let detail = e.detail ? cleanText(e.detail) : null;
+  // A business window the model mislabelled as an absence keeps its real name.
+  if (e.kind === "away" && /black friday|cyber monday|bfcm|peak|freeze|blackout|cutover|go-?live|launch|release|migration|sale/i.test(e.title)) {
+    e.kind = "deadline";
+  }
+  // A "meeting" spread over weeks is a proposal without a date yet: show it once.
+  if (e.kind === "meeting" && end && (Date.parse(end) - Date.parse(start)) / 86_400_000 > 3) {
+    end = null;
+    if (!/to be confirmed|tbc|tbd/i.test(title)) title = `${title} (date to be confirmed)`;
+  }
   if (e.kind === "away") {
     title = awayTitle(e.title);
     if (detail && PRIVATE_REASON.test(detail)) detail = null;
@@ -189,7 +198,9 @@ function toEvent(raw: unknown, valid: Set<string>, id: string, version: number):
 export const eventWhen = (e: { start: string; end: string | null; time: string | null }) =>
   `${e.start}${e.end ? ` to ${e.end}` : ""}${e.time ? ` ${e.time}` : ""}`;
 
-const eventRestricted = (e: CalEvent) => (e.confidential ? { restricted: e.sources } : {});
+// Calendars are per teammate, so a calendar change in History is shown only to
+// those who can open one of its sources.
+const eventRestricted = (e: CalEvent) => ({ restricted: e.sources });
 
 async function saveVersion(args: {
   contactId: string;
@@ -249,7 +260,7 @@ async function fullBuild(contact: Contact, token: string, currentVersion: number
   const evidence = await buildEvidence(contact);
   const { system, user } = fullBuildPrompt(contact, today(), evidence.text);
   await extendLock(contact.id, token);
-  const result = await completeJson(system, user, (v) => LlmFullSchema.parse(v), { maxTokens: 7000 });
+  const result = await completeJson(system, user, (v) => LlmFullSchema.parse(v), { maxTokens: 10000 });
   const version = currentVersion + 1;
   const profile = emptyProfile();
   const unverified = await unverifiedContactLines(contact);

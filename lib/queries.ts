@@ -3,6 +3,7 @@ import { describeRefs } from "./evidence";
 import { llmConfigured, modelName } from "./llm";
 import { SECTION_KEYS, type CalEvent, type Profile, type VersionDiff } from "./types";
 import { PRIVATE_REASON, awayTitle, cleanText } from "./text";
+import { parseOutOfOffice } from "./ooo";
 
 /** Absences never reveal why (also for events saved before this rule existed). */
 const neutralAway = (e: CalEvent): CalEvent =>
@@ -168,8 +169,8 @@ export async function activity(contactId: string, viewerId: string) {
 export async function notesFor(contactId: string, viewerId: string) {
   const rows = await q(
     `SELECT id, user_id, author_name, kind, text, target_claim_id, created_at, updated_at, previous_text IS NOT NULL AS edited
-     FROM insights WHERE contact_id = $1 AND deleted_at IS NULL ORDER BY coalesce(updated_at, created_at) DESC`,
-    [contactId],
+     FROM insights WHERE contact_id = $1 AND user_id = $2 AND deleted_at IS NULL ORDER BY coalesce(updated_at, created_at) DESC`,
+    [contactId, viewerId],
   );
   return rows.map((r) => ({
     id: r.id,
@@ -184,24 +185,126 @@ export async function notesFor(contactId: string, viewerId: string) {
   }));
 }
 
+/** A recorded meeting is a fact, not an inference: it goes on the calendar as is. */
+function meetingDay(at: Date, tz: string) {
+  const zone = tz || "UTC";
+  const date = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(at);
+  const time = new Intl.DateTimeFormat("en-US", { timeZone: zone, hour: "numeric", minute: "2-digit", timeZoneName: "short" }).format(at);
+  return { date, time };
+}
+
+async function recordedMeetings(contacts: Map<string, { name: string; company: string }>) {
+  const rows = await q(
+    `SELECT m.*, (SELECT min(ordinal) FROM transcript_entries t WHERE t.transcript_id = m.transcript_id) AS first_line
+     FROM meetings m WHERE m.start_at IS NOT NULL`,
+  );
+  return rows.flatMap((m) =>
+    ((m.contact_ids ?? []) as string[])
+      .filter((cid) => contacts.has(cid))
+      .map((cid) => {
+        const { date, time } = meetingDay(new Date(m.start_at), m.timezone);
+        const people = ((m.attendees ?? []) as { name: string }[]).map((a) => a.name);
+        return {
+          id: `m_${m.id}`,
+          title: m.title as string,
+          start: date,
+          end: null,
+          time,
+          kind: "meeting" as const,
+          detail: people.length ? `Recorded meeting with ${people.join(", ")}.` : "Recorded meeting.",
+          sources: m.transcript_id && m.first_line != null ? [`${m.transcript_id}#${m.first_line}`] : [],
+          confidential: false,
+          updatedIn: 0,
+          recorded: true,
+          contactId: cid,
+          contactName: contacts.get(cid)!.name,
+          company: contacts.get(cid)!.company,
+        };
+      }),
+  );
+}
+
+/** Out-of-office replies are filtered from the profile, but their dates belong on the calendar. */
+async function autoReplyAbsences(contacts: Map<string, { name: string; company: string }>) {
+  const rows = await q(
+    `SELECT e.id, e.body_text, e.sent_at, l.contact_id FROM emails e
+     JOIN contact_email_links l ON l.email_id = e.id
+     JOIN contacts c ON c.id = l.contact_id AND lower(c.email) = lower(e.from_email)
+     WHERE e.noise = 'auto_reply'`,
+  );
+  return rows.flatMap((r) => {
+    const win = parseOutOfOffice(r.body_text ?? "", r.sent_at);
+    const contact = contacts.get(r.contact_id);
+    if (!win || !contact) return [];
+    return [
+      {
+        id: `ooo_${r.id}`,
+        title: "Out of office",
+        start: win.start,
+        end: win.end === win.start ? null : win.end,
+        time: null,
+        kind: "away" as const,
+        detail: "From their automatic reply. Plan around it: no meetings or deadlines on these dates.",
+        sources: [r.id as string],
+        confidential: false,
+        updatedIn: 0,
+        recorded: true,
+        contactId: r.contact_id as string,
+        contactName: contact.name,
+        company: contact.company,
+      },
+    ];
+  });
+}
+
 /** Every contact's calendar items the viewer may see, for the shared calendar. */
 export async function calendar(viewerId: string) {
   const rows = await q(
     `SELECT c.id, c.name, c.company, p.data FROM contacts c JOIN profiles p ON p.contact_id = c.id
      WHERE p.data IS NOT NULL ORDER BY c.sort`,
   );
-  const all = rows.flatMap((r) =>
+  const extracted = rows.flatMap((r) =>
     (((r.data as Profile).events ?? []) as CalEvent[]).map((e) => ({
       ...e,
       ...neutralAway(e),
+      recorded: false,
       contactId: r.id,
       contactName: r.name,
       company: r.company,
     })),
   );
+  const contacts = new Map(
+    (await q(`SELECT id, name, company FROM contacts`)).map((r) => [r.id as string, { name: r.name as string, company: r.company as string }]),
+  );
+  const meetings = await recordedMeetings(contacts);
+  const absences = await autoReplyAbsences(contacts);
+  const overlaps = (a: { start: string; end: string | null }, b: { start: string; end: string | null }) =>
+    a.start <= (b.end ?? b.start) && b.start <= (a.end ?? a.start);
+  // The model often lists a recorded meeting too; keep the recorded one.
+  const transcriptOf = (s: string) => s.split("#")[0];
+  const all = [
+    ...meetings,
+    ...absences,
+    ...extracted.filter(
+      (e) =>
+        // The auto-reply states the exact absence; drop the model's overlapping guess.
+        !(e.kind === "away" && absences.some((a) => a.contactId === e.contactId && overlaps(a, e))) &&
+        !(
+          e.kind === "meeting" &&
+          meetings.some(
+            (m) =>
+              m.contactId === e.contactId &&
+              (m.start === e.start || e.sources.some((s) => m.sources.some((ms) => transcriptOf(ms) === transcriptOf(s)))),
+          )
+        ),
+    ),
+  ];
   const info = await describeRefs([...new Set(all.flatMap((e) => e.sources))], viewerId);
+  // Each teammate's calendar comes from their own mail: an entry shows only when
+  // they can open at least one of its sources (an email they were on, a meeting
+  // they attended, their own note).
   const events = all
-    .filter((e) => !e.confidential || e.sources.some((s) => info[s]?.accessible))
+    .filter((e) => e.sources.some((s) => info[s]?.accessible))
     .map((e) => ({ ...e, sources: e.sources.filter((s) => info[s]?.accessible) }))
     .sort((a, b) => a.start.localeCompare(b.start));
   const pending = await q(

@@ -27,7 +27,7 @@ interface CalItem {
 }
 
 const KIND: Record<Kind, { label: string; pill: string; dot: string }> = {
-  away: { label: "Away", pill: "bg-warn-soft text-warn", dot: "bg-warn" },
+  away: { label: "Away", pill: "bg-surface-2 text-muted ring-1 ring-inset ring-border", dot: "bg-subtle" },
   meeting: { label: "Meeting", pill: "bg-accent-soft text-accent", dot: "bg-accent" },
   deadline: { label: "Deadline", pill: "bg-danger-soft text-danger", dot: "bg-danger" },
 };
@@ -83,6 +83,9 @@ export function CalendarView() {
   }, [cursor]);
 
   const upcoming = events.filter((e) => (e.end ?? e.start) >= today).slice(0, 8);
+  const monthStart = ymd(cursor);
+  const monthEnd = ymd(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0));
+  const monthEvents = events.filter((e) => e.start <= monthEnd && (e.end ?? e.start) >= monthStart);
   const monthLabel = cursor.toLocaleDateString("en-US", { month: "long", year: "numeric" });
   const shift = (n: number) => setCursor((c) => new Date(c.getFullYear(), c.getMonth() + n, 1));
 
@@ -91,7 +94,9 @@ export function CalendarView() {
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-text">Calendar</h1>
-          <p className="mt-1 text-[14px] text-muted">When clients are away, what&apos;s booked, and deadlines they set.</p>
+          <p className="mt-1 text-[14px] text-muted">
+            When clients are away, what&apos;s booked, and deadlines they set, from the emails and meetings you were part of.
+          </p>
         </div>
         <div className="flex items-center gap-1.5">
           <Button size="sm" onClick={() => setCursor(new Date(new Date().getFullYear(), new Date().getMonth(), 1))}>
@@ -211,6 +216,9 @@ export function CalendarView() {
             </div>
           </div>
 
+          {/* Month list (phones): the grid is too small to read there */}
+          <MonthList events={monthEvents} onSelect={setSelected} />
+
           {selected && <EventDetail event={selected} onClose={() => setSelected(null)} />}
 
           <section className="mt-6">
@@ -308,5 +316,30 @@ function EventDetail({ event, onClose }: { event: CalItem; onClose: () => void }
         </div>
       </div>
     </div>
+  );
+}
+function MonthList({ events, onSelect }: { events: CalItem[]; onSelect: (e: CalItem) => void }) {
+  return (
+    <section className="mt-4 md:hidden">
+      {events.length === 0 ? (
+        <p className="rounded-xl border border-border bg-surface px-4 py-3 text-[14px] text-subtle">Nothing this month.</p>
+      ) : (
+        <ul className="divide-y divide-border rounded-xl border border-border bg-surface">
+          {events.map((e) => (
+            <li key={e.contactId + e.id}>
+              <button onClick={() => onSelect(e)} className="flex w-full items-start gap-3 px-4 py-3 text-left">
+                <span className={clsx("mt-1.5 size-2 shrink-0 rounded-full", KIND[e.kind].dot)} />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[14px] font-medium text-text">
+                    {e.contactName} · {e.title}
+                  </span>
+                  <span className="block text-[13px] text-subtle">{formatRange(e)}</span>
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

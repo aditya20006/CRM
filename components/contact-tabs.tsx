@@ -122,13 +122,13 @@ function VersionCard({ v }: { v: VersionRow }) {
               ))}
               {(d.eventsAdded ?? []).map((e, i) => (
                 <DiffItem key={`ea${i}`} tone="added" label="Calendar">
-                  {e.title} <span className="text-muted">· {e.when}</span>
+                  {e.title} <span className="text-muted">· {formatWhen(e.when)}</span>
                 </DiffItem>
               ))}
               {(d.eventsRemoved ?? []).map((e, i) => (
                 <DiffItem key={`er${i}`} tone="removed" label="Calendar">
                   <span className="block text-muted line-through decoration-border-strong">
-                    {e.title} · {e.when}
+                    {e.title} · {formatWhen(e.when)}
                   </span>
                   {e.reason && <span className="mt-1 block text-[13px] text-subtle">{e.reason}</span>}
                 </DiffItem>
@@ -442,4 +442,21 @@ function Loading() {
       Loading
     </div>
   );
+}
+
+/** "2026-12-08 to 2026-12-10 10:00 AM PT" → "Tue, Dec 8 – Thu, Dec 10, 2026 · 10:00 AM PT" */
+function formatWhen(when: string) {
+  const m = /^(\d{4}-\d{2}-\d{2})(?: to (\d{4}-\d{2}-\d{2}))?\s*(.*)$/.exec(when);
+  if (!m) return when;
+  const fmt = (d: string, year: boolean) => {
+    const [y, mo, da] = d.split("-").map(Number);
+    return new Date(y, mo - 1, da).toLocaleDateString("en-US", {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      ...(year ? { year: "numeric" } : {}),
+    });
+  };
+  const range = m[2] ? `${fmt(m[1], false)} – ${fmt(m[2], true)}` : fmt(m[1], true);
+  return m[3] ? `${range} · ${m[3]}` : range;
 }

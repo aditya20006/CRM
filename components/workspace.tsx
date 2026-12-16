@@ -158,7 +158,7 @@ function Shell({ contactId }: { contactId: string | null }) {
         onApplied={() => {
           mutateIncoming();
           refreshAll();
-          globalMutate((key) => typeof key === "string" && key.startsWith("/api/contacts/"));
+          globalMutate((key) => typeof key === "string" && (key.startsWith("/api/contacts/") || key === "/api/calendar"));
         }}
       />
       <ResetDialog

@@ -84,7 +84,9 @@ export const LlmEventSchema = z.object({
     .string()
     .transform((v): EventKind => {
       const s = v.toLowerCase();
-      if (/away|unavail|ooo|out|travel|leave|holiday|block/.test(s)) return "away";
+      // Freezes and blackout windows are work constraints, not someone being away.
+      if (/freeze|blackout|window|deadline|due|milestone/.test(s)) return "deadline";
+      if (/\baway\b|unavail|\booo\b|out of office|\btravel|\bleave\b|holiday|vacation/.test(s)) return "away";
       if (/dead|due/.test(s)) return "deadline";
       return "meeting";
     })

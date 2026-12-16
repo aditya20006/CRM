@@ -31,12 +31,13 @@ READ FOR CONTEXT, NOT KEYWORDS
 - Resolve relative dates ("next Tuesday", "the week of the 11th", "after the holidays") against the date of the email or meeting they appear in, not today.
 
 EVENTS (the shared calendar)
-- kind "away": when the contact is unavailable or travelling. Title is neutral and short, e.g. "Out of office", "Travelling", "Limited availability". Never include the personal reason.
+- Be thorough: the team plans around this calendar. List EVERY dated item in the evidence, past and future: each proposed or booked call, demo, workshop, review, QBR, deadline, delivery date, go-live, kickoff, freeze window, renewal, budget date and absence. A busy contact usually has 10-30. Recorded meetings are added automatically; you may skip them.
+- kind "away": ONLY when the contact personally cannot be reached (travel, leave, out of office). Business windows such as a peak sales period, code freeze, cutover or blackout are "deadline" with start and end, titled for what they are (e.g. "Black Friday peak: zero downtime"). Title is neutral and short, e.g. "Out of office", "Travelling", "Limited availability". Never include the personal reason.
 - kind "meeting": a call, workshop or review that is booked or firmly proposed with a date.
 - kind "deadline": a date the contact set or committed to ("summary by Thursday noon CT", "kickoff Jan 12").
-- start and end are YYYY-MM-DD (end only for multi-day ranges, inclusive). "time" only when stated, with timezone, e.g. "10:00 CT".
+- start and end are YYYY-MM-DD (end only for multi-day ranges, inclusive). "time" only when stated, as "h:mm AM/PM TZ", e.g. "10:30 AM CT".
 - "detail": one plain sentence on what happened and why it matters to us, e.g. "Asked us not to schedule the production cutover that weekend." or "Elena committed to sending the signed SOW by this date." For "away", describe only the impact on our work, never the personal reason.
-- Skip vague ones with no resolvable date. Keep past events too: they explain history.
+- Skip only items with no resolvable date. Keep past events too: they explain history.
 
 CONFIDENTIALITY (weigh who was in the conversation)
 - Each email shows From/To/Cc and each meeting its invitees. Only those people heard it.
