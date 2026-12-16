@@ -27,6 +27,9 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
 | `OPENROUTER_BASE_URL` | no | Any OpenAI-compatible endpoint. Default `https://openrouter.ai/api/v1`. Point it at Ollama (`http://localhost:11434/v1`), Groq, etc. to swap providers. |
 | `OPENROUTER_MODEL` | no | Default `nvidia/nemotron-3.5-super-vl:free`. Avoid `openrouter/free` as the primary: it can route to 1–2B models. |
 | `OPENROUTER_FALLBACK_MODELS` | no | Comma-separated models OpenRouter tries if the primary is overloaded. |
+| `GEMINI_API_KEY` | no | Google AI Studio key. When set, Gemini answers first and OpenRouter is the automatic backup. |
+| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` | no | Main Gemini model (default `gemini-3.8-flash`) and the ones tried when it is overloaded or out of quota. |
+| `GEMINI_REASONING` | no | Gemini thinking effort, `low` by default. |
 | `OPENROUTER_REASONING_TOKENS` | no | Cap on reasoning-model "thinking" tokens (default 1500; `0` disables). Without a cap, free reasoning models can spend the whole budget thinking and return nothing. |
 | `DATABASE_URL` | prod only | Postgres connection string. Set automatically by the Vercel ↔ Neon integration. |
 | `DEMO_PASSWORD` | prod | Shared sign-in password. Empty locally means you sign in by picking a teammate. |

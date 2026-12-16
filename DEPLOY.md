@@ -60,6 +60,8 @@ The project folder is already a git repository with one commit (Git and Node.js 
      | `OPENROUTER_MODEL` | `nvidia/nemotron-3.5-super-vl:free` |
      | `OPENROUTER_FALLBACK_MODELS` | `google/gemma-4-31b-it:free,z-ai/glm-5.3:free` |
      | `OPENROUTER_REASONING_TOKENS` | `1500` |
+     | `GEMINI_API_KEY` | optional: your Google AI Studio key (Gemini first, OpenRouter as backup) |
+     | `GEMINI_MODEL` | optional, `gemini-3.8-flash` |
      | `DEMO_PASSWORD` | a password you choose; everyone signs in with it |
      | `SESSION_SECRET` | any long random string (signs the sign-in cookie) |
 

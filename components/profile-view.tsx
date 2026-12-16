@@ -242,7 +242,7 @@ function EmptyProfile({ state, onChanged }: { state: ContactState; onChanged: ()
       <div className="rounded-xl border border-border bg-surface px-6 py-8">
         <h2 className="text-[16px] font-semibold">Connect a model to build profiles</h2>
         <p className="mt-1 max-w-xl text-[14px] text-muted">
-          Add an <code className="font-mono text-[13px] text-text">OPENROUTER_API_KEY</code> to the environment and reload.
+          Add a <code className="font-mono text-[13px] text-text">GEMINI_API_KEY</code> or <code className="font-mono text-[13px] text-text">OPENROUTER_API_KEY</code> to the environment and reload.
         </p>
       </div>
     );

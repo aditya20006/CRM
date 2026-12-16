@@ -1,6 +1,6 @@
 /**
- * Minimal OpenAI-compatible chat adapter (OpenRouter by default). Swapping
- * providers only needs a different base URL / key / model in .env.
+ * Minimal OpenAI-compatible chat adapter: Gemini (Google AI Studio) when
+ * GEMINI_API_KEY is set, with OpenRouter as the automatic backup.
  */
 
 export interface LlmResult {
@@ -19,12 +19,73 @@ export class LlmError extends Error {
   }
 }
 
+/**
+ * Providers in order of preference. Gemini (Google AI Studio) first when its key
+ * is set, OpenRouter as the backup. Both speak the OpenAI chat format.
+ */
+interface Provider {
+  /** Unique per entry, e.g. "gemini:gemini-3.6-flash". */
+  id: string;
+  kind: "gemini" | "openrouter";
+  base: string;
+  key: string;
+  model: string;
+  extra: Record<string, unknown>;
+}
+
+function providers(): Provider[] {
+  const list: Provider[] = [];
+  const geminiKey = process.env.GEMINI_API_KEY;
+  if (geminiKey) {
+    // Google's newest models are often overloaded (503), so several are tried in turn.
+    const models = [
+      process.env.GEMINI_MODEL || "gemini-3.8-flash",
+      ...(process.env.GEMINI_FALLBACK_MODELS ?? "gemini-3.6-flash,gemini-3.5-flash,gemini-flash-latest").split(","),
+    ]
+      .map((m) => m.trim())
+      .filter((m, i, a) => m && a.indexOf(m) === i);
+    for (const model of models) {
+      list.push({
+        id: `gemini:${model}`,
+        kind: "gemini",
+        base: "https://generativelanguage.googleapis.com/v1beta/openai",
+        key: geminiKey,
+        model,
+        // Thinking on "low": enough to weigh context, fast enough for live updates.
+        extra: { reasoning_effort: process.env.GEMINI_REASONING || "low" },
+      });
+    }
+  }
+  if (process.env.OPENROUTER_API_KEY) {
+    const model = process.env.OPENROUTER_MODEL || "openrouter/free";
+    const fallbacks = (process.env.OPENROUTER_FALLBACK_MODELS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const budget = reasoningBudget();
+    list.push({
+      id: "openrouter",
+      kind: "openrouter",
+      base: (process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(/\/$/, ""),
+      key: process.env.OPENROUTER_API_KEY,
+      model,
+      extra: {
+        ...(fallbacks.length ? { models: [model, ...fallbacks] } : {}),
+        // Reasoning models otherwise spend the whole budget thinking and return no answer.
+        reasoning: budget > 0 ? { max_tokens: budget, exclude: true } : { enabled: false },
+        __reasoningBudget: budget,
+      },
+    });
+  }
+  return list;
+}
+
 export function llmConfigured() {
-  return Boolean(process.env.OPENROUTER_API_KEY);
+  return providers().length > 0;
 }
 
 export function modelName() {
-  return process.env.OPENROUTER_MODEL || "openrouter/free";
+  return providers()[0]?.model ?? "not configured";
 }
 
 function reasoningBudget() {
@@ -34,40 +95,35 @@ function reasoningBudget() {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Providers that hit a daily or per-minute quota are skipped for a while. */
+const coolingUntil = new Map<string, number>();
+const isQuota = (msg: string) => /\b429\b|quota|rate limit|resource_exhausted|per-day|per day/i.test(msg);
+
 async function callOnce(
+  provider: Provider,
   messages: { role: "system" | "user" | "assistant"; content: string }[],
   opts: { maxTokens: number; timeoutMs: number },
 ): Promise<LlmResult> {
-  const key = process.env.OPENROUTER_API_KEY;
-  if (!key) throw new LlmError("OPENROUTER_API_KEY is not set.", false);
-  const base = (process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(/\/$/, "");
-  const fallbacks = (process.env.OPENROUTER_FALLBACK_MODELS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-
+  const { __reasoningBudget, ...extra } = provider.extra as { __reasoningBudget?: number };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
   let res: Response;
   try {
-    res = await fetch(`${base}/chat/completions`, {
+    res = await fetch(`${provider.base}/chat/completions`, {
       method: "POST",
       signal: controller.signal,
       headers: {
-        Authorization: `Bearer ${key}`,
+        Authorization: `Bearer ${provider.key}`,
         "Content-Type": "application/json",
-        "X-Title": "Contact Profile Agent",
+        ...(provider.kind === "openrouter" ? { "X-Title": "Contact Profile Agent" } : {}),
       },
       body: JSON.stringify({
-        model: modelName(),
-        ...(fallbacks.length ? { models: [modelName(), ...fallbacks] } : {}),
+        model: provider.model,
         messages,
         temperature: 0.1,
-        // Reasoning models otherwise spend the whole budget thinking and return
-        // no answer: cap the thinking and reserve the rest for the JSON.
-        max_tokens: opts.maxTokens + reasoningBudget(),
+        max_tokens: opts.maxTokens + (__reasoningBudget ?? 0),
         response_format: { type: "json_object" },
-        reasoning: reasoningBudget() > 0 ? { max_tokens: reasoningBudget(), exclude: true } : { enabled: false },
+        ...extra,
       }),
     });
   } catch (err) {
@@ -81,10 +137,11 @@ async function callOnce(
   if (!res.ok) {
     let msg = raw.slice(0, 300);
     try {
-      msg = JSON.parse(raw)?.error?.message || msg;
+      const parsed = JSON.parse(raw);
+      msg = (Array.isArray(parsed) ? parsed[0] : parsed)?.error?.message || msg;
     } catch {}
     const retryable = res.status === 429 || res.status >= 500 || res.status === 408;
-    throw new LlmError(`Model provider returned ${res.status}: ${msg}`, retryable);
+    throw new LlmError(`${provider.kind === "gemini" ? `Gemini (${provider.model})` : "OpenRouter"} returned ${res.status}: ${msg}`, retryable);
   }
   let data: {
     model?: string;
@@ -102,24 +159,18 @@ async function callOnce(
   if (!content) {
     const ch = data.choices?.[0];
     console.error(
-      `[llm] empty content from ${data.model}: finish=${ch?.finish_reason}/${ch?.native_finish_reason} ` +
-        `completion=${data.usage?.completion_tokens} reasoning=${data.usage?.completion_tokens_details?.reasoning_tokens} ` +
-        `reasoningChars=${ch?.message?.reasoning?.length ?? 0}`,
+      `[llm] empty content from ${data.model ?? provider.model}: finish=${ch?.finish_reason}/${ch?.native_finish_reason} ` +
+        `completion=${data.usage?.completion_tokens} reasoning=${data.usage?.completion_tokens_details?.reasoning_tokens}`,
     );
+    throw new LlmError(`The model (${data.model ?? provider.model}) returned an empty response. Try again shortly.`, true);
   }
-  if (!content)
-    throw new LlmError(
-      `The model (${data.model ?? modelName()}) returned an empty response. Free models are often overloaded; try again shortly.`,
-      true,
-    );
   return {
     content,
-    model: data.model || modelName(),
+    model: data.model || provider.model,
     tokensIn: data.usage?.prompt_tokens ?? 0,
     tokensOut: data.usage?.completion_tokens ?? 0,
   };
 }
-
 /** Extracts the first JSON object from a model reply (tolerates fences / prose). */
 export function extractJson(text: string): unknown {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
@@ -152,16 +203,41 @@ export async function completeJson<T>(
   let lastError: Error | null = null;
   let repaired = false;
 
-  for (let attempt = 0; attempt < 4; attempt++) {
+  const all = providers();
+  if (!all.length) throw new LlmError("No model is configured. Add GEMINI_API_KEY or OPENROUTER_API_KEY.", false);
+  // Skip providers that recently ran out of quota, unless every one has.
+  const ready = all.filter((p) => (coolingUntil.get(p.id) ?? 0) < Date.now());
+  const queue = ready.length ? ready : all;
+  let pi = 0;
+  let tries = 0;
+  const failures: string[] = [];
+
+  for (let attempt = 0; attempt < queue.length + 4; attempt++) {
+    const provider = queue[pi];
     let result: LlmResult;
     try {
-      result = await callOnce(messages, callOpts);
+      result = await callOnce(provider, messages, callOpts);
     } catch (err) {
       lastError = err as Error;
-      if (err instanceof LlmError && err.retryable && attempt < 2) {
-        await sleep(1500 * (attempt + 1) ** 2);
+      const msg = (err as Error).message;
+      const retryable = err instanceof LlmError && err.retryable;
+      if (isQuota(msg)) coolingUntil.set(provider.id, Date.now() + (/per.?day|daily/i.test(msg) ? 60 : 2) * 60_000);
+      const busy = /\b503\b|overloaded|high demand|unavailable|timed out/i.test(msg);
+      if (busy) coolingUntil.set(provider.id, Date.now() + 2 * 60_000);
+      // Out of quota, overloaded or failing repeatedly: move on to the next provider.
+      if (pi + 1 < queue.length && (isQuota(msg) || busy || !retryable || tries >= 1)) {
+        failures.push(msg.slice(0, 140));
+        console.warn(`[llm] ${provider.id} failed (${msg.slice(0, 120)}); switching to ${queue[pi + 1].id}`);
+        pi++;
+        tries = 0;
         continue;
       }
+      if (retryable && tries < 2) {
+        tries++;
+        await sleep(1500 * tries ** 2);
+        continue;
+      }
+      if (failures.length) throw new LlmError(`No model could answer. ${[...failures, msg.slice(0, 140)].join(" · ")}`, retryable);
       throw err;
     }
     tokensIn += result.tokensIn;
