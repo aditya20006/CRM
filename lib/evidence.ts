@@ -41,6 +41,22 @@ function partyLabeler(contact: Contact, users: { name: string; email: string }[]
   };
 }
 
+/**
+ * Teammates who may read an email: everyone on it (From, To, Cc) plus whoever's
+ * mailbox it was synced from. A copy synced from one mailbox is still readable by
+ * a colleague who was copied on the same message.
+ */
+function emailReaders(
+  email: { from_email: string; to_emails: string | null; cc_emails: string | null },
+  mailboxOwners: string[],
+  users: { id: string; email: string }[],
+) {
+  const onIt = new Set(
+    [email.from_email, ...splitList(email.to_emails), ...splitList(email.cc_emails)].map((e) => e.trim().toLowerCase()),
+  );
+  return users.filter((u) => mailboxOwners.includes(u.id) || onIt.has(u.email.toLowerCase())).map((u) => u.id);
+}
+
 function splitList(v: string | null) {
   return (v || "")
     .split(",")
@@ -282,12 +298,13 @@ export async function getSourceDetail(ref: string, viewerId: string): Promise<So
   const email = await q1(`SELECT * FROM emails WHERE id = $1`, [ref]);
   if (email) {
     const owners = await q<{ user_id: string }>(`SELECT user_id FROM email_mailboxes WHERE email_id = $1`, [ref]);
-    const accessible = owners.some((o) => o.user_id === viewerId);
+    const readers = emailReaders(email as never, owners.map((o) => o.user_id), users);
+    const accessible = readers.includes(viewerId);
     const base: SourceDetail = {
       ref,
       type: "email",
       accessible,
-      owners: owners.map((o) => nameOf(o.user_id)),
+      owners: readers.map(nameOf),
       title: email.subject,
       date: email.sent_at,
       meta: [{ label: "From", value: `${email.from_name} <${email.from_email}>` }],
@@ -328,14 +345,20 @@ export async function describeRefs(refs: string[], viewerId: string) {
   const emailIds = refs.filter((r) => !r.includes("#"));
   const transcriptIds = [...new Set(refs.filter((r) => r.includes("#")).map((r) => r.split("#")[0]))];
   if (emailIds.length) {
+    const users = await getUsers();
     const emails = await q(
-      `SELECT e.id, e.sent_at, e.from_name,
-         EXISTS (SELECT 1 FROM email_mailboxes m WHERE m.email_id = e.id AND m.user_id = $2) AS mine
+      `SELECT e.id, e.sent_at, e.from_name, e.from_email, e.to_emails, e.cc_emails,
+         coalesce((SELECT json_agg(m.user_id) FROM email_mailboxes m WHERE m.email_id = e.id), '[]'::json) AS owners
        FROM emails e WHERE e.id = ANY($1)`,
-      [emailIds, viewerId],
+      [emailIds],
     );
     for (const e of emails)
-      out[e.id] = { type: "email", date: e.sent_at, label: `Email from ${e.from_name}`, accessible: Boolean(e.mine) };
+      out[e.id] = {
+        type: "email",
+        date: e.sent_at,
+        label: `Email from ${e.from_name}`,
+        accessible: emailReaders(e as never, e.owners as string[], users).includes(viewerId),
+      };
     const notes = await q(`SELECT id, user_id, created_at, updated_at, author_name, kind FROM insights WHERE id = ANY($1)`, [
       emailIds,
     ]);

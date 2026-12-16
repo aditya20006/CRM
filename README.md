@@ -129,7 +129,7 @@ Every call's tokens, model and duration are stored on the version and shown in t
 
 The profile is shared. The raw sources are not:
 
-- An email is readable only by teammates whose mailbox holds it (`email_mailboxes`).
+- An email is readable by the teammates on it (From, To or Cc) and by whoever's mailbox it was synced from (`email_mailboxes`). A copy synced only from Priya's mailbox is still readable by Dev if Dev was copied.
 - A note is readable only by its author.
 - A transcript is readable only by internal attendees.
 
