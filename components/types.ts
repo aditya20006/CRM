@@ -25,6 +25,8 @@ export interface RefInfo {
   type: "email" | "transcript" | "note";
   date: string | null;
   label: string;
+  /** Whether the signed-in teammate may open it (their mailbox, their note, a meeting they attended). */
+  accessible: boolean;
 }
 
 export interface ContactState {

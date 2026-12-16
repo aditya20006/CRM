@@ -172,6 +172,7 @@ export function ProfileBody({
 
   if (!profile) return <EmptyProfile state={state} onChanged={onChanged} />;
 
+  const visible = (refs: string[]) => refs.filter((r) => state.refs[r]?.accessible);
   const recentUpdate = state.lastChange && state.lastChange.mode !== "build" && version > 1 ? state.lastChange : null;
   const isFresh = (c: { updatedIn: number }) => Boolean(recentUpdate) && c.updatedIn === version;
 
@@ -197,12 +198,13 @@ export function ProfileBody({
         >
           {profile.summary.text}
         </p>
-        {profile.summary.sources.length > 0 && (
+        {visible(profile.summary.sources).length > 0 && (
           <button
-            onClick={() => onOpenSources({ title: "Summary", refs: profile.summary.sources })}
+            onClick={() => onOpenSources({ title: "Summary", refs: visible(profile.summary.sources) })}
             className="mt-3 text-[13px] font-medium text-accent underline-offset-2 hover:underline"
           >
-            Based on {profile.summary.sources.length} {profile.summary.sources.length === 1 ? "source" : "sources"}
+            Based on {visible(profile.summary.sources).length}{" "}
+            {visible(profile.summary.sources).length === 1 ? "source" : "sources"}
           </button>
         )}
       </section>
@@ -214,6 +216,7 @@ export function ProfileBody({
           claims={profile.sections[key]}
           firstName={firstName}
           isFresh={isFresh}
+          visible={visible}
           onOpenSources={onOpenSources}
           correcting={correcting}
           setCorrecting={setCorrecting}
@@ -288,6 +291,7 @@ interface SectionProps {
   claims: Claim[];
   firstName: string;
   isFresh: (c: { updatedIn: number }) => boolean;
+  visible: (refs: string[]) => string[];
   onOpenSources: (req: SourceRequest) => void;
   correcting: string | null;
   setCorrecting: (id: string | null) => void;
@@ -296,22 +300,37 @@ interface SectionProps {
   contactId: string;
 }
 
+const PREVIEW = 3;
+
 function Section(props: SectionProps) {
-  const { section, claims } = props;
+  const { section, claims, isFresh, correcting } = props;
   const meta = SECTION_META[section];
+  const [expanded, setExpanded] = useState(false);
+  if (claims.length === 0) return null;
+  // Freshly updated claims and the one being corrected always stay visible.
+  const shown = expanded
+    ? claims
+    : claims.filter((c, i) => i < PREVIEW || isFresh(c) || c.id === correcting);
+  const hidden = claims.length - shown.length;
   return (
     <section aria-labelledby={`h-${section}`} className="rounded-xl border border-border bg-surface">
-      <h2 id={`h-${section}`} className="px-6 pt-5 text-[15px] font-semibold text-text">
+      <h2 id={`h-${section}`} className="px-5 pt-4 text-[15px] font-semibold text-text">
         {meta.title}
       </h2>
-      {claims.length === 0 ? (
-        <p className="px-6 pb-5 pt-1.5 text-[14px] text-subtle">{meta.empty}</p>
+      <ul className="divide-y divide-border px-5 pt-0.5">
+        {shown.map((c) => (
+          <ClaimRow key={c.id} claim={c} {...props} />
+        ))}
+      </ul>
+      {(hidden > 0 || expanded) && claims.length > PREVIEW ? (
+        <button
+          onClick={() => setExpanded((e) => !e)}
+          className="w-full border-t border-border px-5 py-2.5 text-left text-[13px] font-medium text-accent hover:bg-surface-2/60"
+        >
+          {expanded ? "Show less" : `Show ${hidden} more`}
+        </button>
       ) : (
-        <ul className="divide-y divide-border px-6 pb-2 pt-1">
-          {claims.map((c) => (
-            <ClaimRow key={c.id} claim={c} {...props} />
-          ))}
-        </ul>
+        <div className="pb-1.5" />
       )}
     </section>
   );
@@ -335,6 +354,7 @@ function ClaimRow({
   section,
   firstName,
   isFresh,
+  visible,
   onOpenSources,
   correcting,
   setCorrecting,
@@ -345,10 +365,11 @@ function ClaimRow({
   const fresh = isFresh(claim);
   const open = correcting === claim.id;
   const pending = pendingClaims[claim.id] !== undefined;
-  const n = claim.sources.length;
+  const mine = visible(claim.sources);
+  const n = mine.length;
 
   return (
-    <li className={clsx("group py-3.5", fresh && "flash -mx-3 rounded-lg px-3")}>
+    <li className={clsx("group py-3", fresh && "flash -mx-3 rounded-lg px-3")}>
       <div className="flex items-start gap-3">
         <p className="min-w-0 flex-1 text-[15px] leading-relaxed text-text">
           {claim.person && <span className="font-semibold">{claim.person}. </span>}
@@ -369,7 +390,7 @@ function ClaimRow({
       <p className="mt-1 flex flex-wrap items-center gap-x-1.5 text-[13px] text-subtle">
         {fresh && <span className="font-medium text-accent">Updated ·</span>}
         <span className={clsx(claim.basis === "correction" && "font-medium text-accent")}>
-          {section === "openQuestions" && !n ? "Gap in the record" : attribution(claim.basis, firstName)}
+          {section === "openQuestions" && !claim.sources.length ? "Gap in the record" : attribution(claim.basis, firstName)}
         </span>
         {claim.asOf && <span>· {formatDate(claim.asOf)}</span>}
         {claim.confidence === "low" && <span className="font-medium text-warn">· Unconfirmed</span>}
@@ -377,7 +398,7 @@ function ClaimRow({
           <>
             <span aria-hidden>·</span>
             <button
-              onClick={() => onOpenSources({ title: claim.text, refs: claim.sources })}
+              onClick={() => onOpenSources({ title: claim.text, refs: mine })}
               className="font-medium text-muted underline decoration-border-strong underline-offset-2 hover:text-text hover:decoration-current"
             >
               {n} {n === 1 ? "source" : "sources"}

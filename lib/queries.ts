@@ -13,7 +13,7 @@ export async function listContacts() {
   );
 }
 
-export async function contactState(contactId: string) {
+export async function contactState(contactId: string, viewerId: string) {
   const contact = await q1(`SELECT * FROM contacts WHERE id = $1`, [contactId]);
   if (!contact) return null;
   const p = await q1(
@@ -50,7 +50,7 @@ export async function contactState(contactId: string) {
     version: p?.version ?? 0,
     updatedAt: p?.updated_at ?? null,
     lastChange: lastVersion,
-    refs: await describeRefs([...refs]),
+    refs: await describeRefs([...refs], viewerId),
     status: {
       // Only an active lease means work is running; "processing" rows without
       // one are orphans that the next worker re-queues.

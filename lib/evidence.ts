@@ -320,28 +320,45 @@ export async function getSourceDetail(ref: string, viewerId: string): Promise<So
 }
 
 /** Short label + date for citation chips, without exposing content. */
-export async function describeRefs(refs: string[]) {
-  const out: Record<string, { type: "email" | "transcript" | "note"; date: string | null; label: string }> = {};
+export async function describeRefs(refs: string[], viewerId: string) {
+  const out: Record<
+    string,
+    { type: "email" | "transcript" | "note"; date: string | null; label: string; accessible: boolean }
+  > = {};
   const emailIds = refs.filter((r) => !r.includes("#"));
   const transcriptIds = [...new Set(refs.filter((r) => r.includes("#")).map((r) => r.split("#")[0]))];
   if (emailIds.length) {
-    const emails = await q(`SELECT id, sent_at, from_name FROM emails WHERE id = ANY($1)`, [emailIds]);
-    for (const e of emails) out[e.id] = { type: "email", date: e.sent_at, label: `Email from ${e.from_name}` };
-    const notes = await q(`SELECT id, created_at, updated_at, author_name, kind FROM insights WHERE id = ANY($1)`, [emailIds]);
+    const emails = await q(
+      `SELECT e.id, e.sent_at, e.from_name,
+         EXISTS (SELECT 1 FROM email_mailboxes m WHERE m.email_id = e.id AND m.user_id = $2) AS mine
+       FROM emails e WHERE e.id = ANY($1)`,
+      [emailIds, viewerId],
+    );
+    for (const e of emails)
+      out[e.id] = { type: "email", date: e.sent_at, label: `Email from ${e.from_name}`, accessible: Boolean(e.mine) };
+    const notes = await q(`SELECT id, user_id, created_at, updated_at, author_name, kind FROM insights WHERE id = ANY($1)`, [
+      emailIds,
+    ]);
     for (const n of notes)
       out[n.id] = {
         type: "note",
         date: n.updated_at || n.created_at,
         label: `${n.kind === "FEEDBACK" ? "Correction" : "Note"} by ${n.author_name}`,
+        accessible: n.user_id === viewerId,
       };
   }
   if (transcriptIds.length) {
-    const meetings = await q(`SELECT transcript_id, title, start_at FROM meetings WHERE transcript_id = ANY($1)`, [
+    const viewer = (await getUsers()).find((u) => u.id === viewerId);
+    const meetings = await q(`SELECT transcript_id, title, start_at, attendees FROM meetings WHERE transcript_id = ANY($1)`, [
       transcriptIds,
     ]);
     for (const r of refs.filter((r) => r.includes("#"))) {
       const m = meetings.find((x) => x.transcript_id === r.split("#")[0]);
-      if (m) out[r] = { type: "transcript", date: m.start_at, label: m.title };
+      if (!m) continue;
+      const attended = ((m.attendees || []) as Attendee[]).some(
+        (a) => a.isInternal && viewer && a.email.toLowerCase() === viewer.email.toLowerCase(),
+      );
+      out[r] = { type: "transcript", date: m.start_at, label: m.title, accessible: attended };
     }
   }
   return out;
