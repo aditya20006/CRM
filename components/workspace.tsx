@@ -2,11 +2,10 @@
 
 import clsx from "clsx";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { useTheme } from "next-themes";
-import { CalendarDays, CircleAlert, Inbox, LogOut, Monitor, Moon, RotateCcw, Sun } from "lucide-react";
+import { CalendarDays, CircleAlert, Inbox, LogOut, Menu, Monitor, Moon, RotateCcw, Sun, X } from "lucide-react";
 import { ViewerContext, fetcher, useViewer } from "@/lib/client";
 import { Avatar, Spinner } from "./ui";
 import { ToastProvider } from "./toast";
@@ -27,7 +26,7 @@ function PageTabs({
   items: { value: PageTab; label: string }[];
 }) {
   return (
-    <div role="tablist" className="sticky top-0 z-10 -mx-1 mb-6 mt-5 flex gap-6 border-b border-border bg-bg px-1 pt-2">
+    <div role="tablist" className="sticky top-12 z-10 -mx-1 mb-6 mt-5 flex gap-6 md:top-0 border-b border-border bg-bg px-1 pt-2">
       {items.map((it) => (
         <button
           key={it.value}
@@ -60,13 +59,13 @@ export function Workspace({ contactId, viewerId }: { contactId: string | null; v
 }
 
 function Shell({ contactId }: { contactId: string | null }) {
-  const router = useRouter();
   const { mutate: globalMutate } = useSWRConfig();
   const [tab, setTab] = useState<PageTab>("profile");
   const [sources, setSources] = useState<SourceRequest | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [incomingOpen, setIncomingOpen] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const { data: boot, mutate: mutateBoot } = useSWR<{ users: User[]; contacts: ContactListItem[] }>(
     "/api/bootstrap",
@@ -96,20 +95,29 @@ function Shell({ contactId }: { contactId: string | null }) {
   const working = Boolean(state && (state.status.working || state.status.pending > 0));
   const firstName = state?.contact.name.split(" ")[0] ?? "";
 
+  const sidebarProps: SidebarProps = {
+    contacts: boot?.contacts ?? [],
+    users: boot?.users ?? [],
+    activeId: contactId,
+    unsynced,
+    onOpenIncoming: () => setIncomingOpen(true),
+    onReset: () => setResetOpen(true),
+  };
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
+
   return (
     <div className="flex h-dvh overflow-hidden">
-      <Sidebar
-        contacts={boot?.contacts ?? []}
-        users={boot?.users ?? []}
-        activeId={contactId}
-        unsynced={unsynced}
-        onOpenIncoming={() => setIncomingOpen(true)}
-        onReset={() => setResetOpen(true)}
-      />
+      <Sidebar {...sidebarProps} />
+      <MobileDrawer {...sidebarProps} open={menuOpen} onClose={closeMenu} />
 
       <main className="scroll-thin min-w-0 flex-1 overflow-y-auto">
-        <MobileContactBar contacts={boot?.contacts ?? []} activeId={contactId} onPick={(id) => router.push(id === "calendar" ? "/calendar" : `/contacts/${id}`)} />
-        <div className={clsx("mx-auto w-full px-5 pb-16 pt-8 sm:px-8", contactId ? "max-w-3xl" : "max-w-5xl")}>
+        <MobileTopBar
+          title={contactId ? (state?.contact.name ?? "") : "Calendar"}
+          unsynced={unsynced}
+          onMenu={() => setMenuOpen(true)}
+          onOpenIncoming={() => setIncomingOpen(true)}
+        />
+        <div className={clsx("mx-auto w-full px-4 pb-16 pt-5 sm:px-8 md:pt-8", contactId ? "max-w-3xl" : "max-w-5xl")}>
           {!contactId ? (
             <CalendarView />
           ) : error ? (
@@ -173,28 +181,34 @@ function Shell({ contactId }: { contactId: string | null }) {
   );
 }
 
-function Sidebar({
-  contacts,
-  users,
-  activeId,
-  unsynced,
-  onOpenIncoming,
-  onReset,
-}: {
+type SidebarProps = {
   contacts: ContactListItem[];
   users: User[];
   activeId: string | null;
   unsynced: number;
   onOpenIncoming: () => void;
   onReset: () => void;
-}) {
+};
+
+function Sidebar(props: SidebarProps) {
   return (
     <nav aria-label="Workspace" className="hidden w-60 shrink-0 flex-col border-r border-border bg-surface md:flex">
       <div className="flex h-12 items-center gap-2.5 border-b border-border px-4">
         <span className="flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-bold text-primary-fg">V</span>
         <span className="text-[14px] font-semibold text-text">Veloce</span>
       </div>
+      <SidebarContent {...props} />
+    </nav>
+  );
+}
 
+function SidebarContent({ contacts, users, activeId, unsynced, onOpenIncoming, onReset, onNavigate, touch }: SidebarProps & {
+  onNavigate?: () => void;
+  touch?: boolean;
+}) {
+  const row = touch ? "py-2.5" : "py-1.5";
+  return (
+    <>
       <div className="scroll-thin flex-1 overflow-y-auto px-2 py-3">
         <p className="px-2 pb-1.5 text-[12px] font-medium text-subtle">Contacts</p>
         <ul className="space-y-0.5">
@@ -205,9 +219,11 @@ function Sidebar({
               <li key={c.id}>
                 <Link
                   href={`/contacts/${c.id}`}
+                  onClick={onNavigate}
                   aria-current={active ? "page" : undefined}
                   className={clsx(
-                    "flex items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors",
+                    "flex items-center gap-2.5 rounded-md px-2 transition-colors",
+                    row,
                     active ? "bg-surface-2" : "hover:bg-surface-2/70",
                   )}
                 >
@@ -228,8 +244,14 @@ function Sidebar({
         </ul>
 
         <button
-          onClick={onOpenIncoming}
-          className="mt-4 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[13px] font-medium text-muted transition-colors hover:bg-surface-2/70 hover:text-text"
+          onClick={() => {
+            onNavigate?.();
+            onOpenIncoming();
+          }}
+          className={clsx(
+            "mt-4 flex w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] font-medium text-muted transition-colors hover:bg-surface-2/70 hover:text-text",
+            row,
+          )}
         >
           <Inbox className="size-4" />
           <span className="flex-1">Incoming activity</span>
@@ -239,9 +261,11 @@ function Sidebar({
         </button>
         <Link
           href="/calendar"
+          onClick={onNavigate}
           aria-current={activeId === null ? "page" : undefined}
           className={clsx(
-            "mt-0.5 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-[13px] font-medium transition-colors",
+            "mt-0.5 flex w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors",
+            row,
             activeId === null ? "bg-surface-2 text-text" : "text-muted hover:bg-surface-2/70 hover:text-text",
           )}
         >
@@ -255,7 +279,10 @@ function Sidebar({
         <div className="flex items-center justify-between">
           <ThemeToggle />
           <button
-            onClick={onReset}
+            onClick={() => {
+              onNavigate?.();
+              onReset();
+            }}
             className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-surface-2 hover:text-text"
           >
             <RotateCcw className="size-3.5" />
@@ -263,7 +290,89 @@ function Sidebar({
           </button>
         </div>
       </div>
-    </nav>
+    </>
+  );
+}
+
+/** Phone header: menu button, current page, and the inbox shortcut. */
+function MobileTopBar({
+  title,
+  unsynced,
+  onMenu,
+  onOpenIncoming,
+}: {
+  title: string;
+  unsynced: number;
+  onMenu: () => void;
+  onOpenIncoming: () => void;
+}) {
+  return (
+    <header className="sticky top-0 z-20 flex h-12 items-center gap-1 border-b border-border bg-surface/95 px-2 backdrop-blur md:hidden">
+      <button
+        onClick={onMenu}
+        aria-label="Open menu"
+        className="flex size-10 items-center justify-center rounded-md text-text hover:bg-surface-2"
+      >
+        <Menu className="size-5" />
+      </button>
+      <p className="min-w-0 flex-1 truncate text-[15px] font-semibold text-text">{title}</p>
+      <button
+        onClick={onOpenIncoming}
+        aria-label={unsynced ? `Incoming activity, ${unsynced} new` : "Incoming activity"}
+        className="relative flex size-10 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-text"
+      >
+        <Inbox className="size-5" />
+        {unsynced > 0 && (
+          <span className="absolute right-1 top-1 flex min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold leading-4 text-white">
+            {unsynced}
+          </span>
+        )}
+      </button>
+    </header>
+  );
+}
+
+/** Phone sidebar: slides in from the left over the page. */
+function MobileDrawer({ open, onClose, ...props }: SidebarProps & { open: boolean; onClose: () => void }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prev;
+    };
+  }, [open, onClose]);
+
+  return (
+    <div className={clsx("fixed inset-0 z-40 md:hidden", !open && "pointer-events-none")} aria-hidden={!open}>
+      <div
+        onClick={onClose}
+        className={clsx("absolute inset-0 bg-black/40 transition-opacity duration-200", open ? "opacity-100" : "opacity-0")}
+      />
+      <nav
+        aria-label="Workspace"
+        className={clsx(
+          "absolute inset-y-0 left-0 flex w-[82%] max-w-[300px] flex-col border-r border-border bg-surface shadow-2xl transition-transform duration-200 ease-out",
+          open ? "translate-x-0" : "-translate-x-full",
+        )}
+      >
+        <div className="flex h-12 items-center gap-2.5 border-b border-border pl-4 pr-1">
+          <span className="flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-bold text-primary-fg">V</span>
+          <span className="flex-1 text-[14px] font-semibold text-text">Veloce</span>
+          <button
+            onClick={onClose}
+            aria-label="Close menu"
+            className="flex size-10 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-text"
+          >
+            <X className="size-5" />
+          </button>
+        </div>
+        <SidebarContent {...props} onNavigate={onClose} touch />
+      </nav>
+    </div>
   );
 }
 
@@ -319,35 +428,6 @@ function ThemeToggle() {
           <Icon className="size-3.5" />
         </button>
       ))}
-    </div>
-  );
-}
-
-function MobileContactBar({
-  contacts,
-  activeId,
-  onPick,
-}: {
-  contacts: ContactListItem[];
-  activeId: string | null;
-  onPick: (id: string) => void;
-}) {
-  return (
-    <div className="flex items-center gap-2 border-b border-border bg-surface px-4 py-2 md:hidden">
-      <span className="flex size-6 items-center justify-center rounded-md bg-primary text-[12px] font-bold text-primary-fg">V</span>
-      <select
-        aria-label="Contact"
-        value={activeId ?? "calendar"}
-        onChange={(e) => onPick(e.target.value)}
-        className="h-8 flex-1 rounded-md border border-border bg-surface px-2 text-[13px] text-text"
-      >
-        {contacts.map((c) => (
-          <option key={c.id} value={c.id}>
-            {c.name} · {c.company}
-          </option>
-        ))}
-        <option value="calendar">Calendar</option>
-      </select>
     </div>
   );
 }
