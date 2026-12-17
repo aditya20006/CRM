@@ -165,7 +165,7 @@ export function CalendarView() {
           <div className="mt-4 hidden overflow-hidden rounded-xl border border-border bg-surface md:block">
             <div className="grid grid-cols-7 border-b border-border">
               {WEEKDAYS.map((d) => (
-                <div key={d} className="px-2 py-2 text-[12px] font-medium text-subtle">
+                <div key={d} className="px-2 py-1.5 text-[12px] font-medium text-subtle">
                   {d}
                 </div>
               ))}
@@ -179,7 +179,7 @@ export function CalendarView() {
                   <div
                     key={key}
                     className={clsx(
-                      "min-h-[104px] border-border p-1.5",
+                      "min-h-[80px] border-border p-1",
                       i % 7 !== 6 && "border-r",
                       i < 35 && "border-b",
                       !inMonth && "bg-bg/60",
@@ -187,20 +187,20 @@ export function CalendarView() {
                   >
                     <span
                       className={clsx(
-                        "inline-flex size-6 items-center justify-center rounded-full text-[12px]",
+                        "inline-flex size-5 items-center justify-center rounded-full text-[11px]",
                         key === today ? "bg-accent font-semibold text-white" : inMonth ? "text-text" : "text-subtle",
                       )}
                     >
                       {d.getDate()}
                     </span>
-                    <div className="mt-1 space-y-1">
-                      {items.slice(0, 3).map((e) => (
+                    <div className="mt-0.5 space-y-0.5">
+                      {items.slice(0, 2).map((e) => (
                         <button
                           key={e.contactId + e.id}
                           onClick={() => setSelected(e)}
                           title={`${e.contactName}: ${e.title}`}
                           className={clsx(
-                            "block w-full truncate rounded px-1.5 py-0.5 text-left text-[12px] font-medium",
+                            "block w-full truncate rounded px-1.5 py-px text-left text-[11.5px] font-medium",
                             KIND[e.kind].pill,
                             selected?.id === e.id && selected.contactId === e.contactId && "ring-2 ring-ring/40",
                           )}
@@ -208,7 +208,14 @@ export function CalendarView() {
                           {e.contactName.split(" ")[0]} · {e.title}
                         </button>
                       ))}
-                      {items.length > 3 && <p className="px-1.5 text-[11px] text-subtle">+{items.length - 3} more</p>}
+                      {items.length > 2 && (
+                        <p
+                          className="truncate px-1.5 text-[11px] text-subtle"
+                          title={items.slice(2).map((e) => `${e.contactName}: ${e.title}`).join("\n")}
+                        >
+                          +{items.length - 2} more
+                        </p>
+                      )}
                     </div>
                   </div>
                 );
