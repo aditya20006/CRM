@@ -184,8 +184,12 @@ function toEvent(raw: unknown, valid: Set<string>, id: string, version: number):
     e.kind = "deadline";
   }
   // A "meeting" spread over weeks is a proposal without a date yet: show it once.
-  if (e.kind === "meeting" && end && (Date.parse(end) - Date.parse(start)) / 86_400_000 > 3) {
+  // A "session/call window" is still a meeting to be scheduled, not a deadline.
+  const isMeetingLike = e.kind === "meeting" || /\b(session|call|meeting|workshop|whiteboard|demo|sync|review)\b/i.test(e.title);
+  if (isMeetingLike && e.kind !== "away" && end && (Date.parse(end) - Date.parse(start)) / 86_400_000 > 3) {
+    e.kind = "meeting";
     end = null;
+    title = title.replace(/\s*\bwindow\b/i, "");
     if (!/to be confirmed|tbc|tbd/i.test(title)) title = `${title} (date to be confirmed)`;
   }
   if (e.kind === "away") {
