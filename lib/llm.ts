@@ -120,7 +120,9 @@ function providers(): Provider[] {
       },
     });
   }
-  return list;
+  // OpenRouter answers first and Gemini is the backup, unless LLM_PRIMARY=gemini.
+  const first = (process.env.LLM_PRIMARY || "openrouter").toLowerCase().startsWith("gem") ? "gemini" : "openrouter";
+  return [...list.filter((p) => p.kind === first), ...list.filter((p) => p.kind !== first)];
 }
 
 export function llmConfigured() {
