@@ -1,15 +1,25 @@
+# Dependencies and build output
 node_modules/
 .next/
 out/
-.data/
-.vercel/
+dist/
+build/
+coverage/
 *.tsbuildinfo
 next-env.d.ts
-.env
-.env*.local
+
+# Local data: embedded database, test results, logs, scratch files
+.data/
+tmp/
+*.log
 npm-debug.log*
 .DS_Store
-.claude/
 
-.vercel
+# Secrets: keep every env file out of git, except the placeholder template
+.env
 .env*
+!.env.example
+
+# Tool state
+.vercel/
+.claude/
