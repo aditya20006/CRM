@@ -1,5 +1,5 @@
 import { after, NextResponse } from "next/server";
-import { processContact } from "./agent";
+import { processProfile, type Pair } from "./agent";
 
 export function json(data: unknown, status = 200) {
   return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
@@ -18,18 +18,32 @@ export function viewerOf(req: Request) {
   return id;
 }
 
-/** Builds several contacts side by side after the response is sent (used after a reset). */
-export function scheduleParallel(contactIds: string[]) {
-  const unique = [...new Set(contactIds)];
-  if (!unique.length) return;
-  after(() => Promise.allSettled(unique.map((id) => processContact(id))));
+/** At most this many profiles call the model at once, so a full rebuild stays under per-minute limits. */
+const CONCURRENCY = 3;
+async function runPool<T>(items: T[], fn: (item: T) => Promise<unknown>) {
+  const queue = [...items];
+  await Promise.allSettled(
+    Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
+      for (let item = queue.shift(); item !== undefined; item = queue.shift()) await fn(item).catch(() => {});
+    }),
+  );
 }
 
-/** Runs the agent for these contacts after the response is sent. */
-export function schedule(contactIds: string[], debounceMs?: number) {
-  const unique = [...new Set(contactIds)];
-  if (!unique.length) return;
-  after(async () => {
-    for (const id of unique) await processContact(id, { debounceMs });
-  });
+const uniq = (pairs: Pair[]) => [...new Map(pairs.map((p) => [`${p.contactId}:${p.viewerId}`, p])).values()];
+
+/** Builds several (contact, viewer) profiles side by side after the response is sent. */
+export function scheduleParallel(pairs: Pair[]) {
+  const list = uniq(pairs);
+  if (!list.length) return;
+  after(() => runPool(list, (p) => processProfile(p)));
+}
+
+/**
+ * Runs the agent for exactly these (contact, viewer) profiles after the response
+ * is sent. Different profiles run side by side; each one debounces its own burst.
+ */
+export function schedule(pairs: Pair[], debounceMs?: number) {
+  const list = uniq(pairs);
+  if (!list.length) return;
+  after(() => runPool(list, (p) => processProfile(p, { debounceMs })));
 }

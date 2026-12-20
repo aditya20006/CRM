@@ -1,6 +1,7 @@
 import { q, q1, type Row } from "./db";
 import { NOISE_LABEL } from "./clean";
 import type { SourceDetail } from "./types";
+import { canOpenSource, getVisibleContext, type VisibleContext } from "./visibility";
 
 export interface Contact {
   id: string;
@@ -41,22 +42,6 @@ function partyLabeler(contact: Contact, users: { name: string; email: string }[]
   };
 }
 
-/**
- * Teammates who may read an email: everyone on it (From, To, Cc) plus whoever's
- * mailbox it was synced from. A copy synced from one mailbox is still readable by
- * a colleague who was copied on the same message.
- */
-function emailReaders(
-  email: { from_email: string; to_emails: string | null; cc_emails: string | null },
-  mailboxOwners: string[],
-  users: { id: string; email: string }[],
-) {
-  const onIt = new Set(
-    [email.from_email, ...splitList(email.to_emails), ...splitList(email.cc_emails)].map((e) => e.trim().toLowerCase()),
-  );
-  return users.filter((u) => mailboxOwners.includes(u.id) || onIt.has(u.email.toLowerCase())).map((u) => u.id);
-}
-
 function splitList(v: string | null) {
   return (v || "")
     .split(",")
@@ -95,13 +80,24 @@ export interface EvidenceFilter {
 }
 
 export interface EvidencePack {
+  /** The visibility gate this pack was built from. */
+  visible: VisibleContext;
   text: string;
   refs: Set<string>;
   counts: { emails: number; skippedEmails: number; transcriptLines: number; notes: number };
 }
 
-/** Renders a contact's evidence as compact, citation-tagged text for the model. */
-export async function buildEvidence(contact: Contact, filter?: EvidenceFilter): Promise<EvidencePack> {
+/**
+ * Renders the evidence ONE teammate may see as citation-tagged text for the model.
+ * Filtering happens here, before any prompt exists: getVisibleContext is the gate,
+ * and an optional filter can only narrow it further (incremental updates).
+ */
+export async function buildEvidence(contact: Contact, viewerId: string, filter?: EvidenceFilter): Promise<EvidencePack> {
+  const visible = await getVisibleContext(viewerId, contact.id);
+  const narrow = (all: string[], only?: string[]) => (filter ? all.filter((id) => (only ?? []).includes(id)) : all);
+  const emailIds = narrow(visible.emailIds, filter?.emailIds);
+  const transcriptIds = narrow(visible.transcriptIds, filter?.transcriptIds);
+  const insightIds = narrow(visible.insightIds, filter?.insightIds);
   const users = await getUsers();
   const senders = await q<{ from_email: string; from_name: string }>(
     `SELECT DISTINCT ON (lower(from_email)) from_email, from_name FROM emails WHERE from_name NOT LIKE '%(%' ORDER BY lower(from_email)`,
@@ -113,12 +109,12 @@ export async function buildEvidence(contact: Contact, filter?: EvidenceFilter): 
   const counts = { emails: 0, skippedEmails: 0, transcriptLines: 0, notes: 0 };
 
   // ---- Emails
-  if (!filter || filter.emailIds?.length) {
+  if (emailIds.length) {
     const emails = await q(
       `SELECT e.* FROM emails e JOIN contact_email_links l ON l.email_id = e.id
-       WHERE l.contact_id = $1 ${filter ? "AND e.id = ANY($2)" : ""}
+       WHERE l.contact_id = $1 AND e.id = ANY($2)
        ORDER BY e.sent_at ASC`,
-      filter ? [contact.id, filter.emailIds] : [contact.id],
+      [contact.id, emailIds],
     );
     const threads = new Map<string, Row[]>();
     for (const e of emails) {
@@ -152,11 +148,11 @@ export async function buildEvidence(contact: Contact, filter?: EvidenceFilter): 
   }
 
   // ---- Transcripts
-  if (!filter || filter.transcriptIds?.length) {
+  if (transcriptIds.length) {
     const meetings = await q(
-      `SELECT * FROM meetings WHERE contact_ids @> $1::jsonb ${filter ? "AND transcript_id = ANY($2)" : ""}
+      `SELECT * FROM meetings WHERE contact_ids @> $1::jsonb AND transcript_id = ANY($2)
        ORDER BY start_at ASC`,
-      filter ? [JSON.stringify([contact.id]), filter.transcriptIds] : [JSON.stringify([contact.id])],
+      [JSON.stringify([contact.id]), transcriptIds],
     );
     for (const m of meetings) {
       if (!m.transcript_id) continue;
@@ -181,11 +177,11 @@ export async function buildEvidence(contact: Contact, filter?: EvidenceFilter): 
   }
 
   // ---- Teammate notes
-  if (!filter || filter.insightIds?.length) {
+  if (insightIds.length) {
     const notes = await q(
-      `SELECT * FROM insights WHERE contact_id = $1 AND deleted_at IS NULL ${filter ? "AND id = ANY($2)" : ""}
+      `SELECT * FROM insights WHERE contact_id = $1 AND deleted_at IS NULL AND id = ANY($2)
        ORDER BY created_at ASC`,
-      filter ? [contact.id, filter.insightIds] : [contact.id],
+      [contact.id, insightIds],
     );
     if (notes.length) parts.push("## TEAMMATE NOTES AND CORRECTIONS (written by our own sales team)");
     for (const n of notes) {
@@ -201,7 +197,7 @@ export async function buildEvidence(contact: Contact, filter?: EvidenceFilter): 
     }
   }
 
-  return { text: parts.join("\n\n"), refs, counts };
+  return { visible, text: parts.join("\n\n"), refs, counts };
 }
 
 /**
@@ -224,30 +220,31 @@ export async function unverifiedContactLines(contact: Contact): Promise<Set<stri
   return out;
 }
 
-/** All refs that currently exist for a contact (used to validate model citations). */
-export async function validRefs(contactId: string): Promise<Set<string>> {
-  const [emails, lines, notes] = await Promise.all([
-    q<{ id: string }>(
-      `SELECT e.id FROM emails e JOIN contact_email_links l ON l.email_id = e.id WHERE l.contact_id = $1 AND e.noise IS NULL`,
-      [contactId],
-    ),
-    q<{ ref: string }>(
-      `SELECT t.transcript_id || '#' || t.ordinal AS ref FROM transcript_entries t
-       JOIN meetings m ON m.id = t.meeting_id WHERE m.contact_ids @> $1::jsonb`,
-      [JSON.stringify([contactId])],
-    ),
-    q<{ id: string }>(`SELECT id FROM insights WHERE contact_id = $1 AND deleted_at IS NULL`, [contactId]),
+/** Refs this viewer may cite for this contact (validates model output after generation). */
+export async function validRefs(contactId: string, viewerId: string): Promise<Set<string>> {
+  const visible = await getVisibleContext(viewerId, contactId);
+  const [emails, lines] = await Promise.all([
+    visible.emailIds.length
+      ? q<{ id: string }>(`SELECT id FROM emails WHERE id = ANY($1) AND noise IS NULL`, [visible.emailIds])
+      : Promise.resolve([]),
+    visible.transcriptIds.length
+      ? q<{ ref: string }>(
+          `SELECT transcript_id || '#' || ordinal AS ref FROM transcript_entries WHERE transcript_id = ANY($1)`,
+          [visible.transcriptIds],
+        )
+      : Promise.resolve([]),
   ]);
-  return new Set([...emails.map((r) => r.id), ...lines.map((r) => r.ref), ...notes.map((r) => r.id)]);
+  return new Set([...emails.map((r) => r.id), ...lines.map((r) => r.ref), ...visible.insightIds]);
 }
 
 /* ------------------------------------------------------------------ */
-/* Source viewer with per-teammate access control                      */
+/* Source viewer: a source the viewer can't open does not exist for    */
+/* them (no "private" placeholder, no owner names, no title).          */
 /* ------------------------------------------------------------------ */
 
 export async function getSourceDetail(ref: string, viewerId: string): Promise<SourceDetail | null> {
+  if (!(await canOpenSource(viewerId, ref))) return null;
   const users = await getUsers();
-  const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? id;
 
   const transcriptMatch = /^(.+)#(\d+)$/.exec(ref);
   if (transcriptMatch) {
@@ -256,35 +253,25 @@ export async function getSourceDetail(ref: string, viewerId: string): Promise<So
     const m = await q1(`SELECT * FROM meetings WHERE transcript_id = $1`, [transcriptId]);
     if (!m) return null;
     const attendees: Attendee[] = m.attendees || [];
-    const internalOwners = users.filter((u) =>
-      attendees.some((a) => a.isInternal && a.email.toLowerCase() === u.email.toLowerCase()),
+    const rows = await q(
+      `SELECT * FROM transcript_entries WHERE transcript_id = $1 AND ordinal BETWEEN $2 AND $3 ORDER BY ordinal`,
+      [transcriptId, ordinal - 2, ordinal + 2],
     );
-    const accessible = internalOwners.some((u) => u.id === viewerId);
-    const base: SourceDetail = {
+    const contactRow = await q1<Contact>(`SELECT c.* FROM contacts c WHERE $1::jsonb @> to_jsonb(c.id)`, [
+      JSON.stringify(m.contact_ids || []),
+    ]);
+    const focus = rows.find((r) => r.ordinal === ordinal);
+    const tag = focus && contactRow ? speakerTag(focus.speaker_name, focus.speaker_user_id, contactRow, attendees, users) : null;
+    return {
       ref,
       type: "transcript",
-      accessible,
-      owners: internalOwners.map((u) => u.name),
+      owners: attendees.filter((a) => a.isInternal).map((a) => a.name),
       title: m.title,
       date: m.start_at,
       meta: [
         { label: "Attendees", value: attendees.map((a) => a.name).join(", ") },
         { label: "Line", value: String(ordinal) },
       ],
-    };
-    if (!accessible) return base;
-    const rows = await q(
-      `SELECT * FROM transcript_entries WHERE transcript_id = $1 AND ordinal BETWEEN $2 AND $3 ORDER BY ordinal`,
-      [transcriptId, ordinal - 2, ordinal + 2],
-    );
-    const contactRow = await q1<Contact>(
-      `SELECT c.* FROM contacts c WHERE $1::jsonb @> to_jsonb(c.id)`,
-      [JSON.stringify(m.contact_ids || [])],
-    );
-    const focus = rows.find((r) => r.ordinal === ordinal);
-    const tag = focus && contactRow ? speakerTag(focus.speaker_name, focus.speaker_user_id, contactRow, attendees, users) : null;
-    return {
-      ...base,
       context: rows.map((r) => ({ ordinal: r.ordinal, speaker: r.speaker_name, text: r.text, focus: r.ordinal === ordinal })),
       speakerNote:
         tag?.kind === "teammate" && focus?.speaker_user_id
@@ -297,91 +284,58 @@ export async function getSourceDetail(ref: string, viewerId: string): Promise<So
 
   const email = await q1(`SELECT * FROM emails WHERE id = $1`, [ref]);
   if (email) {
-    const owners = await q<{ user_id: string }>(`SELECT user_id FROM email_mailboxes WHERE email_id = $1`, [ref]);
-    const readers = emailReaders(email as never, owners.map((o) => o.user_id), users);
-    const accessible = readers.includes(viewerId);
-    const base: SourceDetail = {
+    const meta = [{ label: "From", value: `${email.from_name} <${email.from_email}>` }];
+    if (email.to_emails) meta.push({ label: "To", value: email.to_emails });
+    if (email.cc_emails) meta.push({ label: "Cc", value: email.cc_emails });
+    if (email.noise) meta.push({ label: "Filtered", value: NOISE_LABEL[email.noise as keyof typeof NOISE_LABEL] });
+    return {
       ref,
       type: "email",
-      accessible,
-      owners: readers.map(nameOf),
+      owners: [],
       title: email.subject,
       date: email.sent_at,
-      meta: [{ label: "From", value: `${email.from_name} <${email.from_email}>` }],
+      meta,
+      body: email.clean_text || email.body_text,
     };
-    if (!accessible) return base;
-    if (email.to_emails) base.meta.push({ label: "To", value: email.to_emails });
-    if (email.cc_emails) base.meta.push({ label: "Cc", value: email.cc_emails });
-    if (email.noise) base.meta.push({ label: "Filtered", value: NOISE_LABEL[email.noise as keyof typeof NOISE_LABEL] });
-    return { ...base, body: email.clean_text || email.body_text };
   }
 
-  const note = await q1(`SELECT * FROM insights WHERE id = $1`, [ref]);
+  const note = await q1(`SELECT * FROM insights WHERE id = $1 AND deleted_at IS NULL`, [ref]);
   if (note) {
-    const accessible = note.user_id === viewerId;
-    const base: SourceDetail = {
+    return {
       ref,
       type: "note",
-      accessible,
       owners: [note.author_name],
-      title: note.kind === "FEEDBACK" ? `Correction by ${note.author_name}` : `Note by ${note.author_name}`,
+      title: note.kind === "FEEDBACK" ? `Your correction` : `Your note`,
       date: note.updated_at || note.created_at,
       meta: [],
-      deleted: !!note.deleted_at,
       edited: !!note.previous_text,
+      body: note.text,
     };
-    if (!accessible) return base;
-    return { ...base, body: note.text };
   }
   return null;
 }
 
-/** Short label + date for citation chips, without exposing content. */
-export async function describeRefs(refs: string[], viewerId: string) {
-  const out: Record<
-    string,
-    { type: "email" | "transcript" | "note"; date: string | null; label: string; accessible: boolean }
-  > = {};
-  const emailIds = refs.filter((r) => !r.includes("#"));
-  const transcriptIds = [...new Set(refs.filter((r) => r.includes("#")).map((r) => r.split("#")[0]))];
+/** Short label + date for citation chips. Only refs the viewer can open are described. */
+export async function describeRefs(refs: string[], visible: VisibleContext) {
+  const out: Record<string, { type: "email" | "transcript" | "note"; date: string | null; label: string }> = {};
+  const emailIds = refs.filter((r) => !r.includes("#") && visible.emailIds.includes(r));
+  const noteIds = refs.filter((r) => !r.includes("#") && visible.insightIds.includes(r));
+  const lineRefs = refs.filter((r) => r.includes("#") && visible.transcriptIds.includes(r.split("#")[0]));
   if (emailIds.length) {
-    const users = await getUsers();
-    const emails = await q(
-      `SELECT e.id, e.sent_at, e.from_name, e.from_email, e.to_emails, e.cc_emails,
-         coalesce((SELECT json_agg(m.user_id) FROM email_mailboxes m WHERE m.email_id = e.id), '[]'::json) AS owners
-       FROM emails e WHERE e.id = ANY($1)`,
-      [emailIds],
-    );
-    for (const e of emails)
-      out[e.id] = {
-        type: "email",
-        date: e.sent_at,
-        label: `Email from ${e.from_name}`,
-        accessible: emailReaders(e as never, e.owners as string[], users).includes(viewerId),
-      };
-    const notes = await q(`SELECT id, user_id, created_at, updated_at, author_name, kind FROM insights WHERE id = ANY($1)`, [
-      emailIds,
-    ]);
-    for (const n of notes)
-      out[n.id] = {
-        type: "note",
-        date: n.updated_at || n.created_at,
-        label: `${n.kind === "FEEDBACK" ? "Correction" : "Note"} by ${n.author_name}`,
-        accessible: n.user_id === viewerId,
-      };
+    for (const e of await q(`SELECT id, sent_at, from_name FROM emails WHERE id = ANY($1)`, [emailIds]))
+      out[e.id] = { type: "email", date: e.sent_at, label: `Email from ${e.from_name}` };
   }
-  if (transcriptIds.length) {
-    const viewer = (await getUsers()).find((u) => u.id === viewerId);
-    const meetings = await q(`SELECT transcript_id, title, start_at, attendees FROM meetings WHERE transcript_id = ANY($1)`, [
-      transcriptIds,
+  if (noteIds.length) {
+    for (const n of await q(`SELECT id, created_at, updated_at, kind FROM insights WHERE id = ANY($1)`, [noteIds]))
+      out[n.id] = { type: "note", date: n.updated_at || n.created_at, label: n.kind === "FEEDBACK" ? "Your correction" : "Your note" };
+  }
+  if (lineRefs.length) {
+    const meetings = await q(`SELECT transcript_id, title, start_at FROM meetings WHERE transcript_id = ANY($1)`, [
+      [...new Set(lineRefs.map((r) => r.split("#")[0]))],
     ]);
-    for (const r of refs.filter((r) => r.includes("#"))) {
+    for (const r of lineRefs) {
       const m = meetings.find((x) => x.transcript_id === r.split("#")[0]);
-      if (!m) continue;
-      const attended = ((m.attendees || []) as Attendee[]).some(
-        (a) => a.isInternal && viewer && a.email.toLowerCase() === viewer.email.toLowerCase(),
-      );
-      out[r] = { type: "transcript", date: m.start_at, label: m.title, accessible: attended };
+      if (m) out[r] = { type: "transcript", date: m.start_at, label: m.title };
     }
   }
   return out;

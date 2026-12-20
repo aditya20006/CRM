@@ -3,7 +3,7 @@
 import clsx from "clsx";
 import { useEffect, useMemo, useRef } from "react";
 import useSWR from "swr";
-import { Lock, Mail, Mic, StickyNote, X } from "lucide-react";
+import { Mail, Mic, StickyNote, X } from "lucide-react";
 import { fetcher, formatDateTime, useViewer } from "@/lib/client";
 import { IconButton, Spinner } from "./ui";
 import type { SourceDetail } from "./types";
@@ -81,25 +81,14 @@ export function SourceCard({ sourceRef, query }: { sourceRef: string; query: str
           {data.date && <span className="font-normal">· {formatDateTime(data.date)}</span>}
         </p>
         <h3 className="mt-1 text-[14px] font-semibold leading-snug text-text">{data.title}</h3>
-        {from && data.accessible && <p className="mt-0.5 text-[13px] text-muted">From {from}</p>}
+        {from && <p className="mt-0.5 text-[13px] text-muted">From {from}</p>}
       </header>
 
       <div className="px-4 py-3">
         {data.deleted && (
           <p className="mb-2 rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">This note has since been deleted.</p>
         )}
-        {!data.accessible ? (
-          <p className="flex items-start gap-2 text-[13px] text-muted">
-            <Lock className="mt-0.5 size-3.5 shrink-0" />
-            <span>
-              {data.type === "email"
-                ? `Private to ${names(data.owners)}. You can see it supports this, but not what it says.`
-                : data.type === "note"
-                  ? `Private note by ${data.owners[0]}.`
-                  : `Only attendees (${names(data.owners)}) can open this recording.`}
-            </span>
-          </p>
-        ) : data.context ? (
+        {data.context ? (
           <div className="space-y-1">
             {data.context.map((l) => (
               <div
@@ -145,7 +134,3 @@ function HighlightedBody({ body, query }: { body: string; query: string }) {
   );
 }
 
-function names(list: string[]) {
-  if (list.length <= 1) return list[0] ?? "another teammate";
-  return `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
-}

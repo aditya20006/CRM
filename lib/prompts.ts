@@ -3,7 +3,7 @@ import type { Contact } from "./evidence";
 const RULES = (contact: Contact, today: string) => `You maintain the CRM profile of ${contact.name} (${contact.title}, ${contact.company}). A salesperson on our team reads it right before a call. Today is ${today}.
 
 GROUNDING
-- Every claim must be supported by the evidence and cite evidence ids exactly as written inside square brackets, e.g. "email_002", "transcript_001#4", "insight_003". Never invent ids.
+- Every claim, event and the summary must be supported by the evidence and cite evidence ids exactly as they appear inside the square brackets of the evidence below (an email id, a transcript id with "#" and its line number, or a note id). Never invent or alter ids.
 - Never invent facts or fill a section just to have something. An empty list is correct when there is no support.
 - Do not turn one-off events (a trip, a conference, an out-of-office, one late reply) into lasting traits.
 - Never record sensitive personal data, even if it appears in the evidence: health, medical leave, pregnancy, religion, politics, sexuality, finances, or family problems.
@@ -39,12 +39,11 @@ EVENTS (the shared calendar)
 - "detail": one plain sentence on what happened and why it matters to us, e.g. "Asked us not to schedule the production cutover that weekend." or "Elena committed to sending the signed SOW by this date." For "away", describe only the impact on our work, never the personal reason.
 - Skip only items with no resolvable date. Keep past events too: they explain history.
 
-CONFIDENTIALITY (weigh who was in the conversation)
-- Each email shows From/To/Cc and each meeting its invitees. Only those people heard it.
-- Set "confidential": true when the claim (a) is about one of OUR teammates (criticism of them, wanting them added to or removed from calls, complaints about them), (b) was said in confidence ("between us", "off the record", "don't share", "just for you"), or (c) came through a private one-to-one channel and would embarrass or hurt someone if forwarded.
-- A confidential claim is shown only to teammates who were part of that conversation, so cite only the sources from that conversation, and keep it as its own claim: never merge it into a non-confidential claim.
-- Never put confidential content in the summary or in changeSummary.
-- Ordinary business facts (budget, tech stack, deadlines, preferences about format) are not confidential even if they came from a one-to-one email.
+NEWEST SOURCE WINS
+- The evidence is exactly what this teammate has access to. Use only it; never assume facts from elsewhere.
+- When sources disagree, the newest email, meeting or note is the current truth (compare the dates on each item). Older statements become history in "changes", never the current value.
+- Example: if an older email says they run on GCP and a later meeting says they standardized on Azure, the current stack is Azure; GCP appears only as "moved from GCP to Azure".
+- Example: an interim or acting role that a newer source says has ended is not current; record it only as a change.
 
 URGENCY
 - "urgency": "high" for goals, concerns and open questions with a deadline within ~30 days of today, an ultimatum (e.g. "or we'll switch vendors"), or an active blocker; otherwise "normal".
@@ -65,11 +64,11 @@ const SECTIONS_GUIDE = `SECTIONS
 - communication: how they like to communicate and work (format, timing, meeting rules, tone, what annoys them).
 - personal: lasting rapport details the contact volunteered (where they are based, interests). Usually short or empty. No trips, family events or absences: those are events.
 - changes: facts that changed over time (old -> new, when).
-- openQuestions: gaps worth clarifying on the next call, or unverified items. Sources optional.`;
+- openQuestions: gaps worth clarifying on the next call, or unverified items. Cite the evidence that raises the question.`;
 
-const EVENT_SHAPE = `{"title": string, "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"|null, "time": string|null, "detail": string, "kind": "away"|"meeting"|"deadline", "sources": string[], "confidential": boolean}`;
+const EVENT_SHAPE = `{"title": string, "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"|null, "time": string|null, "detail": string, "kind": "away"|"meeting"|"deadline", "sources": string[]}`;
 
-const CLAIM_SHAPE =`{"text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal", "confidential": boolean}`;
+const CLAIM_SHAPE =`{"label": string (2-5 word headline naming the point, e.g. "Q4 peak stability", "Prefers 5-bullet updates"; no names, no full sentence), "text": string, "sources": string[], "basis": "contact"|"colleague"|"teammate"|"correction", "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal"}`;
 
 export function fullBuildPrompt(contact: Contact, today: string, evidence: string) {
   const system = `${RULES(contact, today)}
@@ -88,23 +87,36 @@ Aim for the 3-7 most useful claims per section; fewer is fine.`;
   return { system, user };
 }
 
-export function patchPrompt(contact: Contact, today: string, currentProfile: string, newEvidence: string, notes: string[]) {
+export function patchPrompt(
+  contact: Contact,
+  today: string,
+  currentProfile: string,
+  newEvidence: string,
+  notes: string[],
+  review: string[] = [],
+) {
   const system = `${RULES(contact, today)}
 
 ${SECTIONS_GUIDE}
 
 TASK
-You receive the CURRENT PROFILE (each claim has an id like [c12]) and only the NEW OR CHANGED EVIDENCE. Update the profile with the smallest set of operations:
+You receive the CURRENT PROFILE (each claim has an id like [c12]) and only the NEW OR CHANGED EVIDENCE. The new evidence is newer than everything in the profile.
+First, go through EVERY existing claim (all sections, the summary and events) and ask: does the new evidence end, fill, reverse or resolve it? Typical cases: a temporary or interim role has ended, a vacancy was filled, a plan or vendor was replaced, a concern or blocker was resolved, a date moved, an open question was answered (remove it). Each such claim must be updated to the current state or removed; never leave an outdated claim next to the new fact. A "changes" claim about something that has changed again must be updated to the full, current story (e.g. "Took on the interim InfoSec role in September; it ended in December when a permanent CISO started").
+Then update the profile with the smallest set of operations:
 - "update" an existing claim when the new evidence refines or replaces it (keep still-valid sources, add the new ones).
 - "remove" a claim the new evidence shows is wrong or no longer true. When a fact changed, also "add" a "changes" claim (old -> new).
 - "add" a claim only for genuinely new information. Never duplicate an existing claim.
 - A CORRECTION about a specific claim id must be applied to that claim.
 - If the new evidence holds nothing worth keeping, return an empty ops list.
-- Return "summary" only if the 2-3 sentence summary is now inaccurate; otherwise null.
+- Always return "summary": the full 2-3 sentence summary as it should read now. Rewrite any part the new evidence makes outdated (an ended role, a replaced plan); keep it unchanged otherwise.
+
+CHECK LIST
+The user message may end with CLAIMS TO CHECK: existing claims that share topics with the new evidence. For EACH of them return a "review" entry: "current" if it is still true as written after the new evidence, "outdated" if the new evidence ends, answers, replaces or contradicts any part of it. For every "outdated" claim also return an "update" (rewritten to the current state) or a "remove" op. An open question the new evidence answers is "outdated".
 
 OUTPUT
 Return ONLY a JSON object:
 {"changeSummary": string (one plain sentence for the team, e.g. "Marcus is back on platform work full-time; removed the interim InfoSec role."),
+ "review": [ {"id": "c12", "verdict": "current" | "outdated"} ],
  "summary": {"text": string, "sources": string[]} | null,
  "ops": [ {"op": "add", "section": "role"|"relationships"|"goals"|"concerns"|"communication"|"personal"|"changes"|"openQuestions", "claim": Claim}
         | {"op": "update", "id": "c12", "claim": Claim}
@@ -116,6 +128,6 @@ and Event = ${EVENT_SHAPE}
 To change an event (new date, cancelled), remove it and add the corrected one.`;
   const user = `CURRENT PROFILE\n${currentProfile}\n\nNEW OR CHANGED EVIDENCE\n${newEvidence}${
     notes.length ? `\n\nCONTEXT\n${notes.map((n) => `- ${n}`).join("\n")}` : ""
-  }`;
+  }${review.length ? `\n\nCLAIMS TO CHECK (return a review verdict for each)\n${review.join("\n")}` : ""}`;
   return { system, user };
 }

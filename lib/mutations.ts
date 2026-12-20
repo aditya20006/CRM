@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { q, q1, rawQuery, ALL_TABLES, resetReadyFlag, ready } from "./db";
-import { enqueueChange } from "./agent";
+import { enqueueChange, type Pair } from "./agent";
+import { canViewInsight, viewersOfEmail, viewersOfInsight, viewersOfMeeting } from "./visibility";
 import { insertEmails, insertLinks, insertMailboxes, insertMeetings } from "./seed";
 import { SEED, type LiveEvent, type SeedEmail, type SeedMeeting, type SeedTranscript } from "./seed-data";
 
@@ -10,14 +11,15 @@ const shortId = () => randomUUID().slice(0, 8);
 /* Emails                                                              */
 /* ------------------------------------------------------------------ */
 
-export async function addEmail(email: SeedEmail, mailboxUserIds: string[], contactIds: string[]) {
+/** Fans out only to teammates who have this email in their mailbox. */
+export async function addEmail(email: SeedEmail, mailboxUserIds: string[], contactIds: string[]): Promise<Pair[]> {
   await insertEmails([email]);
   await insertMailboxes(mailboxUserIds.map((userId) => ({ emailId: email.id, userId })));
   await insertLinks(contactIds.map((contactId) => ({ contactId, emailId: email.id })));
-  for (const contactId of contactIds) {
-    await enqueueChange(contactId, "email_added", email.id, `Email from ${email.fromName}: ${email.subject}`);
-  }
-  return contactIds;
+  const viewers = await viewersOfEmail(email.id);
+  const targets = contactIds.flatMap((contactId) => viewers.map((viewerId) => ({ contactId, viewerId })));
+  await enqueueChange(targets, "email_added", email.id, `Email from ${email.fromName}: ${email.subject}`);
+  return targets;
 }
 
 export async function addManualEmail(input: {
@@ -48,20 +50,20 @@ export async function addManualEmail(input: {
     isInbound: inbound,
     attachments: [],
   };
-  await addEmail(email, [viewer.id], [contact.id]);
-  return id;
+  return addEmail(email, [viewer.id], [contact.id]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Meetings                                                            */
 /* ------------------------------------------------------------------ */
 
-export async function addTranscript(meeting: SeedMeeting, transcript: SeedTranscript) {
+/** Fans out only to teammates who attended. */
+export async function addTranscript(meeting: SeedMeeting, transcript: SeedTranscript): Promise<Pair[]> {
   await insertMeetings([meeting], [transcript]);
-  for (const contactId of meeting.contactIds) {
-    await enqueueChange(contactId, "transcript_added", transcript.id, `Meeting: ${meeting.title}`);
-  }
-  return meeting.contactIds;
+  const viewers = await viewersOfMeeting(meeting.attendees);
+  const targets = meeting.contactIds.flatMap((contactId) => viewers.map((viewerId) => ({ contactId, viewerId })));
+  await enqueueChange(targets, "transcript_added", transcript.id, `Meeting: ${meeting.title}`);
+  return targets;
 }
 
 /** Accepts "Speaker: text" lines, as pasted from a recorder export. */
@@ -109,14 +111,13 @@ export async function addManualTranscript(input: { contactId: string; viewerId: 
     ],
     contactIds: [contact.id],
   };
-  await addTranscript(meeting, {
+  return addTranscript(meeting, {
     id: transcriptId,
     meetingId,
     startTime: meeting.startAt,
     endTime: meeting.endAt,
     entries,
   });
-  return transcriptId;
 }
 
 /* ------------------------------------------------------------------ */
@@ -146,38 +147,49 @@ export async function addNote(input: {
     input.kind === "FEEDBACK"
       ? `${user.name} corrected the profile${input.targetClaimId ? "" : ""}`
       : `${user.name} added a note`;
-  await enqueueChange(input.contactId, "note_added", id, label);
-  return id;
+  const targets = (await viewersOfInsight({ user_id: user.id })).map((viewerId) => ({ contactId: input.contactId, viewerId }));
+  await enqueueChange(targets, "note_added", id, label);
+  return { id, targets };
 }
 
 export async function updateNote(id: string, text: string, byUserId: string, at?: string) {
   const note = await q1(`SELECT * FROM insights WHERE id = $1 AND deleted_at IS NULL`, [id]);
   if (!note) throw new Error("That note no longer exists.");
-  if (note.user_id !== byUserId) throw new Error("Only the author can edit this note.");
-  if (note.text === text.trim()) return note.contact_id as string;
+  if (!canViewInsight(byUserId, note)) throw new Error("You can only edit notes you can see.");
+  if (note.text === text.trim()) return [] as Pair[];
   await q(`UPDATE insights SET previous_text = text, text = $2, updated_at = $3 WHERE id = $1`, [
     id,
     text.trim(),
     at ?? new Date().toISOString(),
   ]);
-  await enqueueChange(note.contact_id, "note_updated", id, `${note.author_name} edited a note`);
-  return note.contact_id as string;
+  const targets = (await viewersOfInsight(note)).map((viewerId) => ({ contactId: note.contact_id as string, viewerId }));
+  await enqueueChange(targets, "note_updated", id, `${note.author_name} edited a note`);
+  return targets;
 }
 
 export async function deleteNote(id: string, byUserId: string) {
   const note = await q1(`SELECT * FROM insights WHERE id = $1 AND deleted_at IS NULL`, [id]);
   if (!note) throw new Error("That note no longer exists.");
-  if (note.user_id !== byUserId) throw new Error("Only the author can delete this note.");
-  await q(`UPDATE insights SET deleted_at = now() WHERE id = $1`, [id]);
-  await enqueueChange(note.contact_id, "note_deleted", id, `${note.author_name} deleted a note`);
-  return note.contact_id as string;
+  if (!canViewInsight(byUserId, note)) throw new Error("You can only delete notes you can see.");
+  // Regenerate the profiles that could have used it: whoever may view it, plus
+  // any profile that still cites it. Then purge the note itself.
+  const viewers = new Set(await viewersOfInsight(note));
+  const citing = await q<{ viewer_id: string }>(
+    `SELECT viewer_id FROM viewer_profiles WHERE contact_id = $1 AND data::text LIKE $2`,
+    [note.contact_id, `%"${id}"%`],
+  );
+  for (const c of citing) viewers.add(c.viewer_id);
+  const targets = [...viewers].map((viewerId) => ({ contactId: note.contact_id as string, viewerId }));
+  await enqueueChange(targets, "note_deleted", id, `${note.author_name} deleted a note`, { text: note.text });
+  await q(`DELETE FROM insights WHERE id = $1`, [id]);
+  return targets;
 }
 
 /* ------------------------------------------------------------------ */
 /* Incoming CRM activity (the dataset's simulatedLiveEvents)           */
 /* ------------------------------------------------------------------ */
 
-export async function applyLiveEvent(event: LiveEvent): Promise<string[]> {
+export async function applyLiveEvent(event: LiveEvent): Promise<Pair[]> {
   const claimed = await q1(
     `INSERT INTO applied_live_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING event_id`,
     [event.eventId],
@@ -194,19 +206,18 @@ export async function applyLiveEvent(event: LiveEvent): Promise<string[]> {
     case "TRANSCRIPT_ADDED":
       return addTranscript(p.meeting, p.transcript);
     case "INSIGHT_ADDED":
-      await addNote({
+      return (await addNote({
         id: p.insight.id,
         contactId: p.insight.contactId,
         userId: p.insight.userId,
         kind: p.insight.kind,
         text: p.insight.text,
         createdAt: p.insight.createdAt,
-      });
-      return [p.insight.contactId];
+      })).targets;
     case "INSIGHT_UPDATED":
-      return [await updateNote(p.insightId, p.text, p.updatedByUserId, p.updatedAt)];
+      return updateNote(p.insightId, p.text, p.updatedByUserId, p.updatedAt);
     case "INSIGHT_DELETED":
-      return [await deleteNote(p.insightId, p.deletedByUserId)];
+      return deleteNote(p.insightId, p.deletedByUserId);
   }
   return [];
 }

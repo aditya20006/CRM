@@ -48,7 +48,7 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
    - *Automatic reply from Elena*: filtered without a model call, with no profile churn.
    - *Maya added a correction* (Epic, not Oracle): applied over older evidence.
    - *Meeting recorded* with Jordan: adds the Austin move and timezone change, the $120K Q1 budget and the no-third-party-JS constraint.
-5. **Switch teammate.** Sign out (bottom left) and sign in as Dev or Maya. Each teammate sees only the sources they were part of (on the email, at the meeting, or author of the note); statements marked *Confidential* appear only for them.
+5. **Switch teammate.** Sign out (bottom left) and sign in as Dev or Maya. Each teammate gets their own profile built only from the emails in their mailbox, meetings they attended and their own notes. Maya has no shared activity with Jordan, so her Jordan profile is empty.
 6. **Log activity** to paste any email or a `Speaker: text` transcript. **Reset** restores the seed data.
 
 ---
@@ -125,24 +125,28 @@ Every call's tokens, model and duration are stored on the version and shown in t
 
 ## Reliability
 
-- **Per-contact lease lock** (`profiles.lock_token/lock_until`, atomic `UPDATE … WHERE lock_until < now()`): only one worker updates a contact at a time, across serverless instances. Crashed workers' leases expire after 4 minutes, and orphaned `processing` changes are re-queued.
-- **Queue, not fire-and-forget.** Every mutation writes a `changes` row first. Work is kicked with `after()`, and any later page load or poll re-kicks it if something is still pending, so a killed function cannot lose an update.
+- **Per-profile lease lock** (`viewer_profiles.lock_token/lock_until`, atomic `UPDATE … WHERE lock_until < now()`): only one worker updates a (contact, teammate) profile at a time, across serverless instances. Crashed workers' leases expire after 4 minutes, and orphaned `processing` changes are re-queued.
+- **Queue, not fire-and-forget.** Every mutation writes a `viewer_changes` row for each teammate who can see it first. Work is kicked with `after()`, and any later page load or poll re-kicks it if something is still pending, so a killed function cannot lose an update.
 - **Failure never breaks a profile.** Provider 429/5xx/timeouts retry with backoff. Malformed JSON gets one repair turn and lenient schema coercion. If it still fails, the previous version stays live, the changes are marked *failed* with the reason, and the UI offers **Retry**. Failed builds are not retried automatically, which protects free-tier rate limits.
-- **Optimistic save.** The new profile is written only while the lock token still matches. Every version is kept in `profile_versions` with its diff and trigger.
+- **Optimistic save.** The new profile is written only while the lock token still matches. Every version is kept in `viewer_profile_versions` with its diff and trigger.
 
-## Shared profile, private sources (stretch goal)
+## One profile per teammate (isolation)
 
-The profile is shared. The raw sources are not:
+Every teammate gets their own profile of each contact, generated only from what they can see. Nine profiles in the demo (3 teammates x 3 contacts).
 
-- An email is readable by the teammates on it (From, To or Cc) and by whoever's mailbox it was synced from (`email_mailboxes`). A copy synced only from Priya's mailbox is still readable by Dev if Dev was copied.
-- A note is readable only by its author.
-- A transcript is readable only by internal attendees.
+- **Visibility rules** live in one module, `lib/visibility.ts`:
+  - Email: the teammate has a mailbox copy of that message (`email_mailboxes`) and it is linked to the contact. Checked per message, never per thread.
+  - Meeting and transcript: the teammate is an internal attendee.
+  - Note: `canViewInsight(viewer, insight)`, author-only today. Edits and deletes use the same rule.
+- **One gate.** `getVisibleContext(viewerId, contactId)` returns the only emails, transcripts and notes the model may see. `buildEvidence` and `validRefs` call it, so the full build, incremental updates, rebuilds, citation checks and the source viewer all filter *before* a prompt exists.
+- **Storage per pair.** `viewer_profiles`, `viewer_profile_versions` and `viewer_changes` are keyed by (contact, viewer). An incremental update patches that teammate's own previous profile with their own new evidence.
+- **Provenance.** After generation every claim, event and summary citation is re-validated against the teammate's visible set; anything without a visible source is dropped before it is stored.
+- **Per-viewer surfaces.** Summary, update banner, History, calendar and the Incoming list are all read from the teammate's own data. There is no masking and no "private" placeholder: a profile never contains anything its reader can't see.
+- **Fan-out.** A new email queues work only for teammates who have it in their mailbox, a transcript only for attendees, a note only per `canViewInsight`. Other profiles are not touched. Deleting a note purges it and re-checks only the profiles that used it.
+- **Empty state.** With no shared activity (Maya and Jordan) the profile is "No shared activity yet", with no model call and no History.
+- **Cache.** Each profile stores a hash of its visible source ids and versions; it is regenerated only when that hash changes.
 
-Sources you can't open are not listed at all, and others' notes and activity rows from conversations you weren't in are hidden.
-
-**Confidential claims.** The model weighs who was in each conversation (From/To/Cc, meeting invitees) and marks a claim `confidential` when it was said in confidence, is about one of our own teammates (e.g. "keep Priya off the technical calls", told to Dev alone), or would hurt someone if forwarded. The server then drops confidential claims for any viewer who can't open at least one of their sources, and removes their entries from History (the version summary becomes a neutral "Profile updated."). Ordinary business facts from a one-to-one email (a confirmed date, a budget) stay shared. The model is told never to put confidential content in the summary.
-
-**Known gap:** this relies on the model flagging confidentiality; a missed flag means a sensitive paraphrase is shared. A stricter variant would default every claim backed only by single-mailbox sources to restricted.
+**Tests:** `node scripts/qa-isolation.mjs` (local dev server) resets, builds all nine profiles, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
 
 **Source highlighting.** When a source opens, the sentences that best match the statement (shared key words and numbers) are highlighted and scrolled into view. It is deterministic and needs no model call.
 

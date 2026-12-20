@@ -157,10 +157,11 @@ export async function seedDatabase() {
       updated_at: i.createdAt,
     })),
   );
+  // One profile per (teammate, contact): nine in the demo.
   await bulk(
-    "profiles",
-    { contact_id: "text", version: "int" },
-    SEED.contacts.map((c) => ({ contact_id: c.id, version: 0 })),
+    "viewer_profiles",
+    { contact_id: "text", viewer_id: "text", version: "int" },
+    SEED.contacts.flatMap((c) => SEED.users.map((u) => ({ contact_id: c.id, viewer_id: u.id, version: 0 }))),
   );
   await rawQuery(`INSERT INTO app_meta (key, value) VALUES ('seeded', now()::text) ON CONFLICT (key) DO NOTHING`);
 }

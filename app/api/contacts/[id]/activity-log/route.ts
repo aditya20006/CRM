@@ -17,9 +17,10 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       transcript?: string;
     };
     const viewerId = viewerOf(req);
+    let targets: Awaited<ReturnType<typeof addManualEmail>> = [];
     if (body.type === "email") {
       if (!body.subject?.trim() || !body.body?.trim()) return json({ error: "Add a subject and a message." }, 400);
-      await addManualEmail({
+      targets = await addManualEmail({
         contactId: id,
         viewerId,
         direction: body.direction === "outbound" ? "outbound" : "inbound",
@@ -28,11 +29,11 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       });
     } else if (body.type === "meeting") {
       if (!body.title?.trim() || !body.transcript?.trim()) return json({ error: "Add a title and the transcript." }, 400);
-      await addManualTranscript({ contactId: id, viewerId, title: body.title.trim(), transcript: body.transcript });
+      targets = await addManualTranscript({ contactId: id, viewerId, title: body.title.trim(), transcript: body.transcript });
     } else {
       return json({ error: "Unknown activity type" }, 400);
     }
-    schedule([id]);
+    schedule(targets);
     return json({ ok: true });
   } catch (err) {
     return fail(err);

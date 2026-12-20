@@ -7,8 +7,9 @@ export const maxDuration = 300;
 export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await params;
-    if (await shouldProcess(id)) schedule([id], 300);
-    const state = await contactState(id, viewerOf(req));
+    const pair = { contactId: id, viewerId: viewerOf(req) };
+    if (await shouldProcess(pair)) schedule([pair], 300);
+    const state = await contactState(id, pair.viewerId);
     if (!state) return json({ error: "Contact not found" }, 404);
     return json(state);
   } catch (err) {

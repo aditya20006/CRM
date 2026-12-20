@@ -3,7 +3,7 @@
 import clsx from "clsx";
 import { useState } from "react";
 import useSWR from "swr";
-import { CircleAlert, Lock, Mail, Mic, PencilLine, RefreshCw, StickyNote, Trash2 } from "lucide-react";
+import { CircleAlert, Mail, Mic, PencilLine, RefreshCw, StickyNote, Trash2 } from "lucide-react";
 import { api, fetcher, fmtTokens, formatDate, formatDateTime, timeAgo, useViewer } from "@/lib/client";
 import { SECTION_META } from "@/lib/types";
 import { Button, IconButton, Spinner, fieldClass } from "./ui";
@@ -373,12 +373,7 @@ function NoteItem({ note, onChanged }: { note: NoteRow; onChanged: () => void })
           </div>
         )}
       </div>
-      {note.text === null ? (
-        <p className="mt-1 flex items-center gap-1.5 text-[14px] text-subtle">
-          <Lock className="size-3.5" />
-          Private note
-        </p>
-      ) : editing ? (
+      {editing ? (
         <div className="mt-2">
           <textarea
             rows={3}

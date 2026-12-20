@@ -117,7 +117,7 @@ function Shell({ contactId }: { contactId: string | null }) {
           onMenu={() => setMenuOpen(true)}
           onOpenIncoming={() => setIncomingOpen(true)}
         />
-        <div className={clsx("mx-auto w-full px-4 pb-16 pt-5 sm:px-8 md:pt-8", contactId ? "max-w-3xl" : "max-w-5xl")}>
+        <div className={clsx("mx-auto w-full px-4 pb-16 pt-5 sm:px-8 md:pt-8", contactId ? "max-w-6xl" : "max-w-5xl")}>
           {!contactId ? (
             <CalendarView />
           ) : error ? (
@@ -146,9 +146,15 @@ function Shell({ contactId }: { contactId: string | null }) {
                   onChanged={refreshAll}
                 />
               )}
-              {tab === "history" && <HistoryTab contactId={contactId} working={working} onChanged={refreshAll} />}
+              {tab === "history" && (
+                <div className="max-w-3xl">
+                  <HistoryTab contactId={contactId} working={working} onChanged={refreshAll} />
+                </div>
+              )}
               {tab === "notes" && (
-                <NotesTab contactId={contactId} firstName={firstName} working={working} onChanged={refreshAll} />
+                <div className="max-w-3xl">
+                  <NotesTab contactId={contactId} firstName={firstName} working={working} onChanged={refreshAll} />
+                </div>
               )}
             </>
           )}

@@ -20,7 +20,6 @@ interface CalItem {
   detail?: string | null;
   kind: Kind;
   sources: string[];
-  confidential?: boolean;
   contactId: string;
   contactName: string;
   company: string;
@@ -281,7 +280,6 @@ function EventDetail({ event, onClose }: { event: CalItem; onClose: () => void }
           <div className="min-w-0 flex-1">
             <p className="text-[12px] font-medium text-subtle">
               {KIND[event.kind].label} · {event.contactName}, {event.company}
-              {event.confidential && <span className="text-warn"> · Confidential</span>}
             </p>
             <h3 className="mt-0.5 text-[17px] font-semibold leading-snug text-text">{event.title}</h3>
             <p className="mt-0.5 text-[14px] text-muted">{formatRange(event)}</p>

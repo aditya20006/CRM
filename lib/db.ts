@@ -65,18 +65,21 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS insights (
     id text PRIMARY KEY, contact_id text NOT NULL, user_id text, author_name text, kind text, text text,
     previous_text text, target_claim_id text, created_at timestamptz, updated_at timestamptz, deleted_at timestamptz)`,
-  `CREATE TABLE IF NOT EXISTS profiles (
-    contact_id text PRIMARY KEY, version int NOT NULL DEFAULT 0, data jsonb, updated_at timestamptz,
-    lock_token text, lock_until timestamptz, last_error text, last_error_at timestamptz)`,
-  `CREATE TABLE IF NOT EXISTS profile_versions (
-    id serial PRIMARY KEY, contact_id text NOT NULL, version int NOT NULL, data jsonb, summary text, diff jsonb,
-    trigger jsonb, mode text, tokens_in int DEFAULT 0, tokens_out int DEFAULT 0, model text, duration_ms int,
-    created_at timestamptz DEFAULT now())`,
-  `CREATE TABLE IF NOT EXISTS changes (
-    id serial PRIMARY KEY, contact_id text NOT NULL, kind text NOT NULL, ref_id text, label text, payload jsonb,
-    status text NOT NULL DEFAULT 'pending', detail text, version int, created_at timestamptz DEFAULT now(),
-    processed_at timestamptz)`,
-  `CREATE INDEX IF NOT EXISTS changes_contact_status ON changes (contact_id, status)`,
+  // The old shared per-contact profile is gone: every profile belongs to one viewer.
+  `DROP TABLE IF EXISTS profiles, profile_versions, changes`,
+  `CREATE TABLE IF NOT EXISTS viewer_profiles (
+    contact_id text NOT NULL, viewer_id text NOT NULL, version int NOT NULL DEFAULT 0, data jsonb,
+    source_hash text, updated_at timestamptz, lock_token text, lock_until timestamptz,
+    last_error text, last_error_at timestamptz, PRIMARY KEY (contact_id, viewer_id))`,
+  `CREATE TABLE IF NOT EXISTS viewer_profile_versions (
+    id serial PRIMARY KEY, contact_id text NOT NULL, viewer_id text NOT NULL, version int NOT NULL, data jsonb,
+    summary text, diff jsonb, trigger jsonb, mode text, tokens_in int DEFAULT 0, tokens_out int DEFAULT 0,
+    model text, duration_ms int, created_at timestamptz DEFAULT now())`,
+  `CREATE TABLE IF NOT EXISTS viewer_changes (
+    id serial PRIMARY KEY, contact_id text NOT NULL, viewer_id text NOT NULL, kind text NOT NULL, ref_id text,
+    label text, payload jsonb, status text NOT NULL DEFAULT 'pending', detail text, version int,
+    created_at timestamptz DEFAULT now(), processed_at timestamptz)`,
+  `CREATE INDEX IF NOT EXISTS viewer_changes_pair ON viewer_changes (contact_id, viewer_id, status)`,
   `CREATE TABLE IF NOT EXISTS applied_live_events (event_id text PRIMARY KEY, applied_at timestamptz DEFAULT now())`,
   `CREATE TABLE IF NOT EXISTS app_meta (key text PRIMARY KEY, value text)`,
 ];
@@ -90,9 +93,9 @@ export const ALL_TABLES = [
   "meetings",
   "transcript_entries",
   "insights",
-  "profiles",
-  "profile_versions",
-  "changes",
+  "viewer_profiles",
+  "viewer_profile_versions",
+  "viewer_changes",
   "applied_live_events",
   "app_meta",
 ];
@@ -105,6 +108,11 @@ async function init() {
     const { seedDatabase } = await import("./seed");
     await seedDatabase();
   }
+  // Every (contact, teammate) pair has its own profile row.
+  await db.query(
+    `INSERT INTO viewer_profiles (contact_id, viewer_id, version)
+     SELECT c.id, u.id, 0 FROM contacts c CROSS JOIN users u ON CONFLICT DO NOTHING`,
+  );
 }
 
 /** Ensures schema + seed data exist. Safe to call on every request. */

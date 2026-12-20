@@ -49,6 +49,7 @@ const sourcesSchema = z
 
 /** What the model returns for a claim. Lenient on purpose: free models drift. */
 export const LlmClaimSchema = z.object({
+  label: z.string().nullish().catch(null),
   text: z.string().min(3),
   sources: sourcesSchema.default([]),
   basis: looseBasis.default("contact"),
@@ -60,11 +61,6 @@ export const LlmClaimSchema = z.object({
     .transform((v) => (String(v ?? "").toLowerCase().startsWith("h") ? ("high" as const) : ("normal" as const)))
     .catch("normal" as const)
     .default("normal"),
-  confidential: z
-    .unknown()
-    .transform((v) => v === true || String(v).toLowerCase() === "true")
-    .catch(false)
-    .default(false),
 });
 export type LlmClaim = z.infer<typeof LlmClaimSchema>;
 
@@ -92,11 +88,6 @@ export const LlmEventSchema = z.object({
     })
     .catch("meeting" as EventKind),
   sources: sourcesSchema.default([]),
-  confidential: z
-    .unknown()
-    .transform((v) => v === true || String(v).toLowerCase() === "true")
-    .catch(false)
-    .default(false),
 });
 
 export interface CalEvent {
@@ -112,7 +103,6 @@ export interface CalEvent {
   detail?: string | null;
   kind: EventKind;
   sources: string[];
-  confidential?: boolean;
   updatedIn: number;
 }
 
@@ -126,6 +116,11 @@ export const LlmPatchSchema = z.object({
   changeSummary: z.string().catch("").default(""),
   summary: z.object({ text: z.string().min(10), sources: sourcesSchema.default([]) }).nullish().catch(null),
   ops: z.array(z.unknown()).catch([]).default([]),
+  /** Verdicts for the claims the server asked the model to check against the new evidence. */
+  review: z
+    .array(z.object({ id: z.string(), verdict: z.string() }).passthrough())
+    .catch([])
+    .default([]),
 });
 
 export const LlmOpSchema = z.discriminatedUnion("op", [
@@ -138,6 +133,8 @@ export const LlmOpSchema = z.discriminatedUnion("op", [
 
 export interface Claim {
   id: string;
+  /** 2-5 word headline shown above the full statement. */
+  label?: string | null;
   text: string;
   sources: string[];
   basis: Basis;
@@ -147,12 +144,7 @@ export interface Claim {
   updatedIn: number;
   /** Deadline soon, an ultimatum or an active blocker. */
   urgency?: "high" | "normal";
-  /** Shared in confidence or about one of our teammates: only people who can open a source see it. */
-  confidential?: boolean;
 }
-
-/** Diff entries for confidential claims carry their sources so history can be filtered per teammate. */
-type Restricted = { restricted?: string[] };
 
 export interface Profile {
   summary: { text: string; sources: string[]; updatedIn: number };
@@ -160,15 +152,17 @@ export interface Profile {
   nextId: number;
   /** Calendar items. Older profiles may not have them yet. */
   events?: CalEvent[];
+  /** The viewer has no emails, meetings or notes with this contact yet. */
+  empty?: boolean;
 }
 
 export interface VersionDiff {
-  added: ({ section: SectionKey; text: string } & Restricted)[];
-  updated: ({ section: SectionKey; before: string; after: string } & Restricted)[];
-  removed: ({ section: SectionKey; text: string; reason: string } & Restricted)[];
+  added: ({ section: SectionKey; text: string })[];
+  updated: ({ section: SectionKey; before: string; after: string })[];
+  removed: ({ section: SectionKey; text: string; reason: string })[];
   /** Calendar changes; absent on older versions. */
-  eventsAdded?: ({ title: string; when: string } & Restricted)[];
-  eventsRemoved?: ({ title: string; when: string; reason: string } & Restricted)[];
+  eventsAdded?: ({ title: string; when: string })[];
+  eventsRemoved?: ({ title: string; when: string; reason: string })[];
   summaryChanged: boolean;
 }
 
@@ -183,7 +177,6 @@ export type ChangeKind =
 export interface SourceDetail {
   ref: string;
   type: "email" | "transcript" | "note";
-  accessible: boolean;
   owners: string[];
   title: string;
   date: string | null;

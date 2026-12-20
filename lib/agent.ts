@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { q, q1, type Row } from "./db";
 import { PRIVATE_REASON, awayTitle, cleanText } from "./text";
 import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Contact } from "./evidence";
-import { completeJson, llmConfigured } from "./llm";
+import { getVisibleContext } from "./visibility";
+import { completeJson, llmConfigured, llmContext } from "./llm";
+import { keywords } from "./highlight";
 import { fullBuildPrompt, patchPrompt } from "./prompts";
 import { NOISE_LABEL } from "./clean";
 import {
@@ -27,50 +29,57 @@ const today = () => new Date().toISOString().slice(0, 10);
 /* Locking: one writer per contact, safe across serverless instances.  */
 /* ------------------------------------------------------------------ */
 
-async function acquireLock(contactId: string, token: string) {
+/** One profile = one (contact, viewer) pair. */
+export interface Pair {
+  contactId: string;
+  viewerId: string;
+}
+const pairKey = (p: Pair) => `${p.contactId}:${p.viewerId}`;
+
+async function acquireLock(p: Pair, token: string) {
   return q1(
-    `UPDATE profiles SET lock_token = $2, lock_until = now() + ($3 || ' seconds')::interval
-     WHERE contact_id = $1 AND (lock_until IS NULL OR lock_until < now())
+    `UPDATE viewer_profiles SET lock_token = $3, lock_until = now() + ($4 || ' seconds')::interval
+     WHERE contact_id = $1 AND viewer_id = $2 AND (lock_until IS NULL OR lock_until < now())
      RETURNING contact_id`,
-    [contactId, token, String(LOCK_SECONDS)],
+    [p.contactId, p.viewerId, token, String(LOCK_SECONDS)],
   );
 }
 
-async function extendLock(contactId: string, token: string) {
+async function extendLock(p: Pair, token: string) {
   await q(
-    `UPDATE profiles SET lock_until = now() + ($3 || ' seconds')::interval WHERE contact_id = $1 AND lock_token = $2`,
-    [contactId, token, String(LOCK_SECONDS)],
+    `UPDATE viewer_profiles SET lock_until = now() + ($4 || ' seconds')::interval
+     WHERE contact_id = $1 AND viewer_id = $2 AND lock_token = $3`,
+    [p.contactId, p.viewerId, token, String(LOCK_SECONDS)],
   );
 }
 
 /** Another worker took over this contact (our lock expired). Not a failure: it finishes the job. */
 class LockLost extends Error {}
 
-async function releaseLock(contactId: string, token: string) {
-  await q(`UPDATE profiles SET lock_token = NULL, lock_until = NULL WHERE contact_id = $1 AND lock_token = $2`, [
-    contactId,
-    token,
-  ]);
+async function releaseLock(p: Pair, token: string) {
+  await q(
+    `UPDATE viewer_profiles SET lock_token = NULL, lock_until = NULL WHERE contact_id = $1 AND viewer_id = $2 AND lock_token = $3`,
+    [p.contactId, p.viewerId, token],
+  );
 }
 
 /* ------------------------------------------------------------------ */
 /* Change queue                                                        */
 /* ------------------------------------------------------------------ */
 
+/** Queues work for exactly the teammates who can see it (callers decide who, via lib/visibility). */
 export async function enqueueChange(
-  contactId: string,
+  targets: Pair[],
   kind: string,
   refId: string | null,
   label: string,
   payload: Record<string, unknown> = {},
 ) {
-  await q(`INSERT INTO changes (contact_id, kind, ref_id, label, payload) VALUES ($1, $2, $3, $4, $5)`, [
-    contactId,
-    kind,
-    refId,
-    label,
-    JSON.stringify(payload),
-  ]);
+  for (const t of targets)
+    await q(
+      `INSERT INTO viewer_changes (contact_id, viewer_id, kind, ref_id, label, payload) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [t.contactId, t.viewerId, kind, refId, label, JSON.stringify(payload)],
+    );
 }
 
 /* ------------------------------------------------------------------ */
@@ -98,15 +107,18 @@ function toClaim(
   if (!parsed.success) return null;
   const c = parsed.data;
   const sources = [...new Set(c.sources.filter((s) => valid.has(s)))];
-  // Grounding gate: every claim except open questions must cite real evidence.
-  if (!sources.length && section !== "openQuestions") return null;
+  // Provenance gate: a claim must cite at least one source this viewer can see.
+  if (!sources.length) return null;
   // Speaker gate: "the contact said it" needs at least one source that is not
   // an unverified transcript line; otherwise it is shown as unconfirmed.
   const onlyUnverified = sources.length > 0 && sources.every((s) => unverified.has(s));
   const text = cleanText(c.text);
   if (text.length < 3) return null;
+  const label = cleanText(c.label ?? "").replace(/[.:;]+$/, "");
   return {
     id,
+    // A headline is short by definition; anything long is a sentence and is dropped.
+    label: label && label.split(/\s+/).length <= 7 && label.length <= 48 ? label : null,
     text,
     sources,
     basis: c.basis,
@@ -115,15 +127,8 @@ function toClaim(
     person: section === "relationships" ? (c.person ?? null) : null,
     updatedIn: version,
     urgency: c.urgency,
-    confidential: c.confidential,
   };
 }
-
-/** History entries for confidential claims keep their sources, so other teammates never see them. */
-const restrictedOf = (...claims: (Claim | undefined)[]) => {
-  const conf = claims.filter((c): c is Claim => Boolean(c?.confidential));
-  return conf.length ? { restricted: [...new Set(conf.flatMap((c) => c.sources))] } : {};
-};
 
 function renderProfileForPatch(p: Profile) {
   const lines = [`SUMMARY: ${p.summary.text} (sources: ${p.summary.sources.join(", ") || "none"})`];
@@ -132,7 +137,7 @@ function renderProfileForPatch(p: Profile) {
     if (!p.sections[key].length) lines.push("(empty)");
     for (const c of p.sections[key]) {
       lines.push(
-        `[${c.id}] ${c.person ? `${c.person}: ` : ""}${c.text} (basis=${c.basis}; asOf=${c.asOf ?? "?"}; urgency=${c.urgency ?? "normal"}${c.confidential ? "; CONFIDENTIAL" : ""}; sources: ${c.sources.join(", ") || "none"})`,
+        `[${c.id}] ${c.label ? `<${c.label}> ` : ""}${c.person ? `${c.person}: ` : ""}${c.text} (basis=${c.basis}; asOf=${c.asOf ?? "?"}; urgency=${c.urgency ?? "normal"}; sources: ${c.sources.join(", ") || "none"})`,
       );
     }
   }
@@ -140,10 +145,46 @@ function renderProfileForPatch(p: Profile) {
   if (!p.events?.length) lines.push("(none)");
   for (const e of p.events ?? []) {
     lines.push(
-      `[${e.id}] ${e.kind} "${e.title}" ${eventWhen(e)}${e.confidential ? " (CONFIDENTIAL)" : ""} (sources: ${e.sources.join(", ")})`,
+      `[${e.id}] ${e.kind} "${e.title}" ${eventWhen(e)} (sources: ${e.sources.join(", ")})`,
     );
   }
   return lines.join("\n");
+}
+
+/**
+ * Existing claims that share topics with the new evidence. The model must give each a verdict,
+ * so an ended role or an answered question isn't left standing next to the new fact.
+ */
+function claimsToCheck(p: Profile, contact: { name: string; company: string }, evidenceText: string) {
+  const skip = keywords(`${contact.name} ${contact.company}`);
+  const ev = keywords(evidenceText);
+  const scored: { id: string; line: string; score: number }[] = [];
+  for (const key of SECTION_KEYS)
+    for (const c of p.sections[key]) {
+      const score = [...keywords(c.text)].filter((w) => !skip.has(w) && ev.has(w)).length;
+      if (score >= 2)
+        scored.push({
+          id: c.id,
+          line:
+            key === "openQuestions"
+              ? `[${c.id}] OPEN QUESTION (does the new evidence answer it? then "outdated"): ${c.text}`
+              : `[${c.id}] (${key}) ${c.text}`,
+          score,
+        });
+    }
+  // Open questions are always checked (an answered question is easy to miss); other claims by overlap, top 20.
+  const open = scored.filter((c) => c.line.includes("OPEN QUESTION"));
+  const rest = scored.filter((c) => !c.line.includes("OPEN QUESTION")).sort((a, b) => b.score - a.score).slice(0, 20);
+  return [...open, ...rest];
+}
+
+/** Two claims say the same thing: most key words shared (Jaccard), or the shorter one mostly inside the longer. */
+function sameClaim(a: string, b: string) {
+  const A = keywords(a);
+  const B = keywords(b);
+  const inter = [...A].filter((w) => B.has(w)).length;
+  const jaccard = inter / Math.max(1, new Set([...A, ...B]).size);
+  return jaccard >= 0.5 || (inter >= 6 && inter / Math.max(1, Math.min(A.size, B.size)) >= 0.55);
 }
 
 function findClaim(p: Profile, id: string): { section: SectionKey; index: number } | null {
@@ -196,21 +237,37 @@ function toEvent(raw: unknown, valid: Set<string>, id: string, version: number):
     title = awayTitle(e.title);
     if (detail && PRIVATE_REASON.test(detail)) detail = null;
   }
-  return { id, title, start, end, time: e.time?.trim() || null, detail, kind: e.kind, sources, confidential: e.confidential, updatedIn: version };
+  return { id, title, start, end, time: e.time?.trim() || null, detail, kind: e.kind, sources, updatedIn: version };
 }
 
 export const eventWhen = (e: { start: string; end: string | null; time: string | null }) =>
   `${e.start}${e.end ? ` to ${e.end}` : ""}${e.time ? ` ${e.time}` : ""}`;
 
-// Calendars are per teammate, so a calendar change in History is shown only to
-// those who can open one of its sources.
-const eventRestricted = (e: CalEvent) => ({ restricted: e.sources });
+/**
+ * Last line of defence before anything is stored: every claim, event and
+ * summary citation must be in this viewer's visible set. Anything else is dropped.
+ */
+function enforceProvenance(profile: Profile, valid: Set<string>) {
+  for (const key of SECTION_KEYS) {
+    profile.sections[key] = profile.sections[key]
+      .map((c) => ({ ...c, sources: c.sources.filter((s) => valid.has(s)) }))
+      .filter((c) => c.sources.length > 0);
+  }
+  profile.events = (profile.events ?? [])
+    .map((e) => ({ ...e, sources: e.sources.filter((s) => valid.has(s)) }))
+    .filter((e) => e.sources.length > 0);
+  profile.summary.sources = profile.summary.sources.filter((s) => valid.has(s));
+  if (!profile.summary.sources.length) profile.summary.text = "";
+  return profile;
+}
+
 
 async function saveVersion(args: {
-  contactId: string;
+  pair: Pair;
   token: string;
   profile: Profile;
   version: number;
+  sourceHash: string;
   summary: string;
   diff: VersionDiff | null;
   changes: Row[];
@@ -219,18 +276,25 @@ async function saveVersion(args: {
   tokensIn: number;
   tokensOut: number;
   durationMs: number;
+  /** Empty-state saves write no History entry. */
+  history?: boolean;
 }) {
+  const { contactId, viewerId } = args.pair;
+  // Re-validate against what this viewer can see right now, after generation.
+  enforceProvenance(args.profile, await validRefs(contactId, viewerId));
   const updated = await q1(
-    `UPDATE profiles SET data = $2, version = $3, updated_at = now(), last_error = NULL, last_error_at = NULL
-     WHERE contact_id = $1 AND lock_token = $4 RETURNING version`,
-    [args.contactId, JSON.stringify(args.profile), args.version, args.token],
+    `UPDATE viewer_profiles SET data = $3, version = $4, source_hash = $5, updated_at = now(), last_error = NULL, last_error_at = NULL
+     WHERE contact_id = $1 AND viewer_id = $2 AND lock_token = $6 RETURNING version`,
+    [contactId, viewerId, JSON.stringify(args.profile), args.version, args.sourceHash, args.token],
   );
   if (!updated) throw new LockLost("Another worker took over this profile.");
+  if (args.history === false) return;
   await q(
-    `INSERT INTO profile_versions (contact_id, version, data, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    `INSERT INTO viewer_profile_versions (contact_id, viewer_id, version, data, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
     [
-      args.contactId,
+      contactId,
+      viewerId,
       args.version,
       JSON.stringify(args.profile),
       args.summary,
@@ -247,7 +311,7 @@ async function saveVersion(args: {
 
 async function markChanges(ids: number[], status: string, detail: string | null, version: number | null) {
   if (!ids.length) return;
-  await q(`UPDATE changes SET status = $2, detail = $3, version = $4, processed_at = now() WHERE id = ANY($1)`, [
+  await q(`UPDATE viewer_changes SET status = $2, detail = $3, version = $4, processed_at = now() WHERE id = ANY($1)`, [
     ids,
     status,
     detail,
@@ -256,14 +320,14 @@ async function markChanges(ids: number[], status: string, detail: string | null,
 }
 
 /* ------------------------------------------------------------------ */
-/* Full build: one LLM call over the cleaned, de-duplicated history.   */
+/* Full build: one LLM call over what THIS viewer can see.             */
 /* ------------------------------------------------------------------ */
 
-async function fullBuild(contact: Contact, token: string, currentVersion: number, changes: Row[]) {
+async function fullBuild(contact: Contact, pair: Pair, token: string, currentVersion: number, changes: Row[]) {
   const started = Date.now();
-  const evidence = await buildEvidence(contact);
+  const evidence = await buildEvidence(contact, pair.viewerId);
   const { system, user } = fullBuildPrompt(contact, today(), evidence.text);
-  await extendLock(contact.id, token);
+  await extendLock(pair, token);
   const result = await completeJson(system, user, (v) => LlmFullSchema.parse(v), { maxTokens: 10000 });
   const version = currentVersion + 1;
   const profile = emptyProfile();
@@ -271,7 +335,7 @@ async function fullBuild(contact: Contact, token: string, currentVersion: number
   for (const key of SECTION_KEYS) {
     for (const raw of result.value.sections[key] ?? []) {
       const claim = toClaim(raw, evidence.refs, key, `c${profile.nextId}`, version, unverified);
-      if (claim) {
+      if (claim && !profile.sections[key].some((c) => c.text.toLowerCase() === claim.text.toLowerCase())) {
         profile.sections[key].push(claim);
         profile.nextId++;
       }
@@ -291,14 +355,15 @@ async function fullBuild(contact: Contact, token: string, currentVersion: number
     updatedIn: version,
   };
   const { emails, transcriptLines, notes, skippedEmails } = evidence.counts;
-  const summary = `Built from ${emails} emails, ${transcriptLines} transcript lines and ${notes} notes${
+  const summary = `Built from your ${emails} emails, ${transcriptLines} transcript lines and ${notes} notes${
     skippedEmails ? ` (${skippedEmails} automated emails filtered out)` : ""
   }.`;
   await saveVersion({
-    contactId: contact.id,
+    pair,
     token,
     profile,
     version,
+    sourceHash: evidence.visible.hash,
     summary,
     diff: null,
     changes,
@@ -317,20 +382,21 @@ async function fullBuild(contact: Contact, token: string, currentVersion: number
 }
 
 /* ------------------------------------------------------------------ */
-/* Incremental update: rules first, then one small LLM patch call.     */
+/* Incremental update: this viewer's own profile + their new evidence. */
 /* ------------------------------------------------------------------ */
 
-async function incrementalUpdate(contact: Contact, token: string, row: Row, changes: Row[]) {
+async function incrementalUpdate(contact: Contact, pair: Pair, token: string, row: Row, changes: Row[]) {
   const started = Date.now();
   const current = row.data as Profile;
   const version = row.version + 1;
   const profile: Profile = structuredClone(current);
   const diff = emptyDiff();
+  const visible = await getVisibleContext(pair.viewerId, pair.contactId);
 
   const emailIds: string[] = [];
   const transcriptIds: string[] = [];
   const insightIds: string[] = [];
-  const deletedIds: string[] = [];
+  const deleted: { id: string; text: string }[] = [];
   const skipped: { id: number; detail: string }[] = [];
   const llmChanges: Row[] = [];
   const ruleChanges: Row[] = [];
@@ -339,7 +405,7 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
   for (const ch of changes) {
     if (ch.kind === "email_added") {
       const e = await q1(`SELECT noise FROM emails WHERE id = $1`, [ch.ref_id]);
-      if (!e) skipped.push({ id: ch.id, detail: "Email no longer exists" });
+      if (!e || !visible.emailIds.includes(ch.ref_id)) skipped.push({ id: ch.id, detail: "Not in your mailbox." });
       else if (e.noise)
         skipped.push({
           id: ch.id,
@@ -350,51 +416,52 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
         llmChanges.push(ch);
       }
     } else if (ch.kind === "transcript_added") {
-      transcriptIds.push(ch.ref_id);
-      llmChanges.push(ch);
-    } else if (ch.kind === "note_added" || ch.kind === "note_updated") {
-      const n = await q1(`SELECT deleted_at, target_claim_id, text FROM insights WHERE id = $1`, [ch.ref_id]);
-      if (!n || n.deleted_at) {
-        deletedIds.push(ch.ref_id);
-        ruleChanges.push(ch);
-      } else {
-        insightIds.push(ch.ref_id);
+      if (!visible.transcriptIds.includes(ch.ref_id)) skipped.push({ id: ch.id, detail: "You did not attend." });
+      else {
+        transcriptIds.push(ch.ref_id);
         llmChanges.push(ch);
-        if (ch.kind === "note_updated") {
-          const citing = SECTION_KEYS.flatMap((k) => profile.sections[k]).filter((c) => c.sources.includes(ch.ref_id));
-          if (citing.length)
-            notes.push(
-              `Note ${ch.ref_id} was edited. Claims that cited it: ${citing.map((c) => `[${c.id}]`).join(", ")}. Re-check them against the new text.`,
-            );
-        }
-        if (n.target_claim_id) {
-          const hit = findClaim(profile, n.target_claim_id);
-          if (hit)
-            notes.push(
-              `${ch.ref_id} is a correction of claim [${n.target_claim_id}] ("${profile.sections[hit.section][hit.index].text}"). Apply it to that claim (update or remove), and fix any other claim it contradicts.`,
-            );
-        }
+      }
+    } else if (ch.kind === "note_added" || ch.kind === "note_updated") {
+      const n = await q1(`SELECT target_claim_id, text FROM insights WHERE id = $1 AND deleted_at IS NULL`, [ch.ref_id]);
+      if (!n || !visible.insightIds.includes(ch.ref_id)) {
+        skipped.push({ id: ch.id, detail: "Note is not visible to you." });
+        continue;
+      }
+      insightIds.push(ch.ref_id);
+      llmChanges.push(ch);
+      if (ch.kind === "note_updated") {
+        const citing = SECTION_KEYS.flatMap((k) => profile.sections[k]).filter((c) => c.sources.includes(ch.ref_id));
+        if (citing.length)
+          notes.push(
+            `Note ${ch.ref_id} was edited. Claims that cited it: ${citing.map((c) => `[${c.id}]`).join(", ")}. Re-check them against the new text.`,
+          );
+      }
+      if (n.target_claim_id) {
+        const hit = findClaim(profile, n.target_claim_id);
+        if (hit)
+          notes.push(
+            `${ch.ref_id} is a correction of claim [${n.target_claim_id}] ("${profile.sections[hit.section][hit.index].text}"). Apply it to that claim (update or remove), and fix any other claim it contradicts.`,
+          );
       }
     } else if (ch.kind === "note_deleted") {
-      deletedIds.push(ch.ref_id);
+      deleted.push({ id: ch.ref_id, text: String(ch.payload?.text ?? "") });
       ruleChanges.push(ch);
     }
   }
 
   // ---- Deterministic: drop citations to deleted notes; drop claims left unsupported.
-  // Claims that still have other sources may have been shaped by the deleted
-  // note, so those (and only those) are sent to the model for a re-check.
   let citationsDropped = 0;
   const recheck: string[] = [];
-  if (deletedIds.length) {
-    const del = new Set(deletedIds);
+  if (deleted.length) {
+    const del = new Set(deleted.map((d) => d.id));
     for (const key of SECTION_KEYS) {
       profile.sections[key] = profile.sections[key].filter((c) => {
         if (!c.sources.some((s) => del.has(s))) return true;
         c.sources = c.sources.filter((s) => !del.has(s));
         citationsDropped++;
         if (c.sources.length === 0) {
-          diff.removed.push({ section: key, text: c.text, reason: "Its only source, a teammate note, was deleted.", ...(c.confidential ? { restricted: deletedIds } : {}) });
+          // The note is purged: History records that something was removed, never what it said.
+          diff.removed.push({ section: key, text: "A statement based only on the deleted note", reason: "Its only source, your note, was deleted." });
           return false;
         }
         recheck.push(c.id);
@@ -407,44 +474,48 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
       e.sources = e.sources.filter((s) => !del.has(s));
       citationsDropped++;
       if (e.sources.length) return true;
-      diff.eventsRemoved!.push({ title: e.title, when: eventWhen(e), reason: "Its only source, a teammate note, was deleted.", ...(e.confidential ? { restricted: deletedIds } : {}) });
+      diff.eventsRemoved!.push({ title: "An entry based only on the deleted note", when: "", reason: "Its only source, your note, was deleted." });
       return false;
     });
     const before = profile.summary.sources.length;
     profile.summary.sources = profile.summary.sources.filter((s) => !del.has(s));
     citationsDropped += before - profile.summary.sources.length;
+    if (before && !profile.summary.sources.length) recheck.push("summary");
   }
   let retracted = "";
   if (recheck.length) {
-    const gone = await q(`SELECT id, author_name, text FROM insights WHERE id = ANY($1)`, [deletedIds]);
-    retracted = `## RETRACTED NOTES (deleted by their authors; never cite them, and drop anything only they supported)\n${gone
-      .map((n) => `- ${n.author_name} deleted: "${n.text}"`)
+    retracted = `## RETRACTED NOTES (you deleted these; never cite or mention them, and drop anything only they supported)\n${deleted
+      .map((n) => `- "${n.text}"`)
       .join("\n")}`;
     notes.push(
-      `A teammate note was deleted. Claims ${recheck.map((id) => `[${id}]`).join(", ")} partly relied on it. Re-check them: rewrite or remove anything that only the deleted note supported, including any mention of it.`,
+      `A note was deleted. ${recheck.filter((id) => id !== "summary").map((id) => `[${id}]`).join(", ") || "The summary"} partly relied on it. Re-check: rewrite or remove anything that only the deleted note supported, including any mention of it${recheck.includes("summary") ? ", and return a new summary" : ""}.`,
     );
   }
 
-  // ---- LLM patch over only the new evidence.
+  // ---- LLM patch over only this viewer's new evidence, against their own profile.
   let model: string | null = null;
   let tokensIn = 0;
   let tokensOut = 0;
   let changeSummary = "";
   if (llmChanges.length || recheck.length) {
     const evidence = llmChanges.length
-      ? await buildEvidence(contact, { emailIds, transcriptIds, insightIds })
+      ? await buildEvidence(contact, pair.viewerId, { emailIds, transcriptIds, insightIds })
       : { text: "", refs: new Set<string>() };
     const evidenceText = [evidence.text, retracted].filter(Boolean).join("\n\n");
     if (evidence.refs.size || recheck.length) {
-      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile), evidenceText, notes);
-      await extendLock(contact.id, token);
-      const result = await completeJson(system, user, (v) => LlmPatchSchema.parse(v), { maxTokens: 3500 });
+      const toCheck = llmChanges.length ? claimsToCheck(profile, contact, evidence.text) : [];
+      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile), evidenceText, notes, toCheck.map((c) => c.line));
+      await extendLock(pair, token);
+      const result = await completeJson(system, user, (v) => LlmPatchSchema.parse(v), { maxTokens: 6000 });
       model = result.model;
       tokensIn = result.tokensIn;
       tokensOut = result.tokensOut;
-      changeSummary = cleanText(result.value.changeSummary);
-      const valid = await validRefs(contact.id);
+      // A re-check after a note was deleted gets a fixed note: the model's own wording could describe the note.
+      changeSummary = llmChanges.length ? cleanText(result.value.changeSummary) : "Re-checked the profile after you deleted a note.";
+      const touched = new Set<string>();
+      const valid = await validRefs(contact.id, pair.viewerId);
       const unverified = await unverifiedContactLines(contact);
+      const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
       for (const rawOp of result.value.ops) {
         const parsed = LlmOpSchema.safeParse(rawOp);
@@ -453,17 +524,27 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
         if (op.op === "add") {
           const claim = toClaim(op.claim, valid, op.section, `c${profile.nextId}`, version, unverified);
           if (!claim) continue;
-          const dupe = profile.sections[op.section].some((c) => c.text.toLowerCase() === claim.text.toLowerCase());
+          const dupe = SECTION_KEYS.some((k) => profile.sections[k].some((c) => norm(c.text) === norm(claim.text)));
           if (dupe) continue;
+          // The same claim reworded: update the existing one instead of adding a second.
+          const twin = profile.sections[op.section].findIndex((c) => sameClaim(c.text, claim.text));
+          if (twin !== -1) {
+            const before = profile.sections[op.section][twin];
+            const merged = { ...claim, id: before.id, sources: [...new Set([...before.sources, ...claim.sources])] };
+            profile.sections[op.section][twin] = merged;
+            touched.add(before.id);
+            diff.updated.push({ section: op.section, before: before.text, after: merged.text });
+            continue;
+          }
           profile.sections[op.section].push(claim);
           profile.nextId++;
-          diff.added.push({ section: op.section, text: claim.text, ...restrictedOf(claim) });
+          diff.added.push({ section: op.section, text: claim.text });
         } else if (op.op === "update") {
           const hit = findClaim(profile, op.id);
           if (!hit) continue;
           const before = profile.sections[hit.section][hit.index];
           const next = toClaim(
-            { ...op.claim, sources: op.claim.sources.length ? op.claim.sources : before.sources },
+            { ...op.claim, label: op.claim.label ?? before.label, sources: op.claim.sources.length ? op.claim.sources : before.sources },
             valid,
             hit.section,
             before.id,
@@ -471,15 +552,15 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
             unverified,
           );
           if (!next) continue;
-          if (!next.sources.length) next.sources = before.sources;
-          // A claim rewritten because of a new teammate note must cite that note,
+          // A claim rewritten because of a new note must cite that note,
           // so deleting the note later re-checks the claim.
           const newNotes = [...evidence.refs].filter((r) => insightIds.includes(r));
           if (next.text !== before.text && newNotes.length && !next.sources.some((s) => evidence.refs.has(s)))
             next.sources = [...next.sources, ...newNotes];
+          touched.add(before.id);
           if (next.text === before.text && next.sources.join() === before.sources.join()) continue;
           profile.sections[hit.section][hit.index] = next;
-          diff.updated.push({ section: hit.section, before: before.text, after: next.text, ...restrictedOf(before, next) });
+          diff.updated.push({ section: hit.section, before: before.text, after: next.text });
         } else if (op.op === "add_event") {
           const ev = toEvent(op.event, valid, `e${profile.nextId}`, version);
           if (!ev) continue;
@@ -487,35 +568,67 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
           if (profile.events.some((x) => x.start === ev.start && x.title.toLowerCase() === ev.title.toLowerCase())) continue;
           profile.events.push(ev);
           profile.nextId++;
-          diff.eventsAdded!.push({ title: ev.title, when: eventWhen(ev), ...eventRestricted(ev) });
+          diff.eventsAdded!.push({ title: ev.title, when: eventWhen(ev) });
         } else if (op.op === "remove_event") {
           const i = (profile.events ?? []).findIndex((x) => x.id === op.id);
           if (i === -1) continue;
           const [gone] = profile.events!.splice(i, 1);
-          diff.eventsRemoved!.push({ title: gone.title, when: eventWhen(gone), reason: cleanText(op.reason) || "No longer accurate.", ...eventRestricted(gone) });
+          diff.eventsRemoved!.push({ title: gone.title, when: eventWhen(gone), reason: cleanText(op.reason) || "No longer accurate." });
         } else if (op.op === "remove") {
           const hit = findClaim(profile, op.id);
           if (!hit) continue;
+          touched.add(op.id);
           const [gone] = profile.sections[hit.section].splice(hit.index, 1);
-          diff.removed.push({ section: hit.section, text: gone.text, reason: cleanText(op.reason) || "No longer accurate.", ...restrictedOf(gone) });
+          diff.removed.push({ section: hit.section, text: gone.text, reason: cleanText(op.reason) || "No longer accurate." });
         }
+      }
+      // A claim the model judged outdated but did not rewrite is removed rather than left standing.
+      const asked = new Set(toCheck.map((c) => c.id));
+      if (toCheck.length)
+        console.info(
+          `[agent] ${pair.viewerId}/${contact.id} checklist: ${toCheck.map((c) => {
+            const r = result.value.review.find((x) => x.id === c.id);
+            return `${c.id}=${touched.has(c.id) ? "rewritten" : r?.verdict ?? "no verdict"}`;
+          }).join(" ")}`,
+        );
+      for (const r of result.value.review) {
+        if (!asked.has(r.id) || touched.has(r.id) || !/outdated|stale|ended|no longer|false/i.test(r.verdict)) continue;
+        const hit = findClaim(profile, r.id);
+        if (!hit) continue;
+        const [gone] = profile.sections[hit.section].splice(hit.index, 1);
+        diff.removed.push({ section: hit.section, text: gone.text, reason: "Outdated by the new evidence." });
       }
       const s = result.value.summary;
       if (s && cleanText(s.text) && cleanText(s.text) !== profile.summary.text) {
         const sources = s.sources.filter((x) => valid.has(x));
-        profile.summary = { text: cleanText(s.text), sources: sources.length ? sources : profile.summary.sources, updatedIn: version };
-        diff.summaryChanged = true;
+        if (sources.length) {
+          profile.summary = { text: cleanText(s.text), sources, updatedIn: version };
+          diff.summaryChanged = true;
+        }
       }
     }
   }
 
   for (const s of skipped) await markChanges([s.id], "skipped", s.detail, null);
+  // The deleted note's text was only kept to re-check claims; purge it now.
+  if (deleted.length)
+    await q(`UPDATE viewer_changes SET payload = '{}'::jsonb WHERE id = ANY($1)`, [
+      changes.filter((c) => c.kind === "note_deleted").map((c) => c.id),
+    ]);
 
   const processed = [...llmChanges, ...ruleChanges];
-  if (!processed.length) return;
+  if (!processed.length) {
+    // Nothing this viewer can see changed; keep the cache key current.
+    await q(`UPDATE viewer_profiles SET source_hash = $3 WHERE contact_id = $1 AND viewer_id = $2`, [
+      pair.contactId,
+      pair.viewerId,
+      visible.hash,
+    ]);
+    return;
+  }
 
   if (diffSize(diff) === 0 && citationsDropped > 0 && !changeSummary) {
-    changeSummary = "Removed citations to a deleted teammate note; the claims they backed are still supported elsewhere.";
+    changeSummary = "Removed citations to your deleted note; the claims they backed are still supported elsewhere.";
   }
   if (diffSize(diff) === 0 && citationsDropped === 0) {
     await markChanges(
@@ -524,13 +637,19 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
       "Reviewed. Nothing in it changes the profile.",
       null,
     );
+    await q(`UPDATE viewer_profiles SET source_hash = $3 WHERE contact_id = $1 AND viewer_id = $2`, [
+      pair.contactId,
+      pair.viewerId,
+      visible.hash,
+    ]);
     if (tokensIn || tokensOut) {
       // Still record the spend so cost reporting stays honest.
       await q(
-        `INSERT INTO profile_versions (contact_id, version, data, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms)
-         VALUES ($1, $2, NULL, $3, NULL, $4, 'noop', $5, $6, $7, $8)`,
+        `INSERT INTO viewer_profile_versions (contact_id, viewer_id, version, data, summary, diff, trigger, mode, tokens_in, tokens_out, model, duration_ms)
+         VALUES ($1, $2, $3, NULL, $4, NULL, $5, 'noop', $6, $7, $8, $9)`,
         [
-          contact.id,
+          pair.contactId,
+          pair.viewerId,
           row.version,
           "Reviewed new activity. No profile changes needed.",
           JSON.stringify(processed.map((c) => ({ id: c.id, kind: c.kind, label: c.label }))),
@@ -555,10 +674,11 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
       .join(", ");
 
   await saveVersion({
-    contactId: contact.id,
+    pair,
     token,
     profile,
     version,
+    sourceHash: visible.hash,
     summary,
     diff,
     changes: processed,
@@ -583,45 +703,76 @@ async function incrementalUpdate(contact: Contact, token: string, row: Row, chan
 const running = new Set<string>();
 
 /**
- * Processes everything queued for a contact. Coalesces bursts into one
- * model call, never overwrites a good profile on failure, and is safe to call
- * from many requests at once (only the lock holder does work).
+ * Processes everything queued for one (contact, viewer) profile. Bursts are
+ * debounced and coalesced into one model call; nothing is regenerated unless
+ * this viewer's visible sources changed (cache key = their source hash).
  */
-export async function processContact(contactId: string, opts: { debounceMs?: number } = {}) {
-  if (running.has(contactId)) return;
-  running.add(contactId);
+export function processProfile(pair: Pair, opts: { debounceMs?: number } = {}) {
+  // Every model call made for this profile is tagged with it (used by the isolation test's stub).
+  return llmContext.run({ contactId: pair.contactId, viewerId: pair.viewerId }, () => processProfileNow(pair, opts));
+}
+
+async function processProfileNow(pair: Pair, opts: { debounceMs?: number }) {
+  const key = pairKey(pair);
+  if (running.has(key)) return;
+  running.add(key);
   const token = randomUUID();
+  const { contactId, viewerId } = pair;
   try {
-    if (!(await acquireLock(contactId, token))) return;
-    // Model calls can be slow and are retried; keep the lock alive while we work
-    // so no one else starts the same build. If this process dies, it still expires.
-    const heartbeat = setInterval(() => void extendLock(contactId, token).catch(() => {}), 30_000);
+    if (!(await acquireLock(pair, token))) return;
+    const heartbeat = setInterval(() => void extendLock(pair, token).catch(() => {}), 30_000);
     try {
       await sleep(opts.debounceMs ?? 1200);
       const contact = await getContact(contactId);
       if (!contact) return;
       for (let round = 0; round < 4; round++) {
-        await q(`UPDATE changes SET status = 'pending' WHERE contact_id = $1 AND status = 'processing'`, [contactId]);
-        const row = await q1(`SELECT version, data FROM profiles WHERE contact_id = $1`, [contactId]);
+        await q(
+          `UPDATE viewer_changes SET status = 'pending' WHERE contact_id = $1 AND viewer_id = $2 AND status = 'processing'`,
+          [contactId, viewerId],
+        );
+        const row = await q1(`SELECT version, data, source_hash FROM viewer_profiles WHERE contact_id = $1 AND viewer_id = $2`, [
+          contactId,
+          viewerId,
+        ]);
         if (!row) return;
-        if (!llmConfigured()) {
-          // Leave the queue untouched so it runs as soon as a key is configured.
-          const onlyDeletes = await q1(
-            `SELECT bool_and(kind = 'note_deleted') AS ok FROM changes WHERE contact_id = $1 AND status = 'pending'`,
-            [contactId],
+        const visible = await getVisibleContext(viewerId, contactId);
+
+        // Empty state: nothing shared with this contact. No model call, no History.
+        if (visible.empty) {
+          const changes = await q(
+            `UPDATE viewer_changes SET status = 'processing' WHERE contact_id = $1 AND viewer_id = $2 AND status = 'pending' RETURNING id`,
+            [contactId, viewerId],
           );
-          if (!row.data || !onlyDeletes?.ok) break;
+          if (!row.data?.empty || row.source_hash !== visible.hash) {
+            await saveVersion({
+              pair, token, profile: { ...emptyProfile(), empty: true }, version: row.version, sourceHash: visible.hash,
+              summary: "", diff: null, changes: [], mode: "rules", model: null, tokensIn: 0, tokensOut: 0, durationMs: 0,
+              history: false,
+            });
+          }
+          await markChanges(changes.map((c) => c.id), "done", "You have no shared activity with this contact.", null);
+          break;
+        }
+
+        if (!llmConfigured()) {
+          const onlyDeletes = await q1(
+            `SELECT bool_and(kind = 'note_deleted') AS ok FROM viewer_changes WHERE contact_id = $1 AND viewer_id = $2 AND status = 'pending'`,
+            [contactId, viewerId],
+          );
+          if (!row.data || row.data.empty || !onlyDeletes?.ok) break;
         }
         const changes = await q(
-          `UPDATE changes SET status = 'processing' WHERE contact_id = $1 AND status = 'pending' RETURNING *`,
-          [contactId],
+          `UPDATE viewer_changes SET status = 'processing' WHERE contact_id = $1 AND viewer_id = $2 AND status = 'pending' RETURNING *`,
+          [contactId, viewerId],
         );
         changes.sort((a, b) => a.id - b.id);
-        const needsBuild = !row.data || changes.some((c) => c.kind === "rebuild");
+        const stale = Boolean(row.data && row.source_hash && row.source_hash !== visible.hash);
+        const needsBuild =
+          !row.data || row.data.empty || changes.some((c) => c.kind === "rebuild") || (stale && !changes.length);
         if (!needsBuild && !changes.length) break;
         try {
-          if (needsBuild) await fullBuild(contact, token, row.version, changes);
-          else await incrementalUpdate(contact, token, row, changes);
+          if (needsBuild) await fullBuild(contact, pair, token, row.version, changes);
+          else await incrementalUpdate(contact, pair, token, row, changes);
         } catch (err) {
           if (err instanceof LockLost) throw err;
           const message = (err as Error).message || "Unknown error";
@@ -633,29 +784,36 @@ export async function processContact(contactId: string, opts: { debounceMs?: num
           );
           throw err;
         }
-        await extendLock(contactId, token);
+        await extendLock(pair, token);
       }
     } finally {
       clearInterval(heartbeat);
-      await releaseLock(contactId, token);
+      await releaseLock(pair, token);
     }
   } catch (err) {
     if (err instanceof LockLost) {
-      // Leave the queue as it is: the new lock holder picks it up.
-      console.warn(`[agent] ${contactId}: ${err.message}`);
+      console.warn(`[agent] ${key}: ${err.message}`);
       return;
     }
     const message = (err as Error).message || "Unknown error";
-    console.error(`[agent] ${contactId}: ${message}`);
-    await q(`UPDATE profiles SET last_error = $2, last_error_at = now() WHERE contact_id = $1`, [contactId, message]);
+    console.error(`[agent] ${key}: ${message}`);
+    await q(`UPDATE viewer_profiles SET last_error = $3, last_error_at = now() WHERE contact_id = $1 AND viewer_id = $2`, [
+      contactId,
+      viewerId,
+      message,
+    ]);
   } finally {
-    running.delete(contactId);
+    running.delete(key);
   }
 }
 
-export async function retryFailed(contactId: string) {
-  await q(`UPDATE changes SET status = 'pending', detail = NULL WHERE contact_id = $1 AND status = 'failed'`, [
-    contactId,
+export async function retryFailed(pair: Pair) {
+  await q(
+    `UPDATE viewer_changes SET status = 'pending', detail = NULL WHERE contact_id = $1 AND viewer_id = $2 AND status = 'failed'`,
+    [pair.contactId, pair.viewerId],
+  );
+  await q(`UPDATE viewer_profiles SET last_error = NULL, last_error_at = NULL WHERE contact_id = $1 AND viewer_id = $2`, [
+    pair.contactId,
+    pair.viewerId,
   ]);
-  await q(`UPDATE profiles SET last_error = NULL, last_error_at = NULL WHERE contact_id = $1`, [contactId]);
 }

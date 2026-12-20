@@ -3,6 +3,49 @@
  * GEMINI_API_KEY is set, with OpenRouter as the automatic backup.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
+/* ---------- Test stub (development only) ----------
+ * When on, completeJson records every prompt with the profile it was built for and
+ * returns a canned answer instead of calling a model. Kept on globalThis so every
+ * route bundle in the dev server shares one switch and one capture list. */
+export interface LlmCapture {
+  contactId: string | null;
+  viewerId: string | null;
+  kind: "full" | "patch";
+  system: string;
+  user: string;
+}
+const g = globalThis as unknown as {
+  __llmCtx?: AsyncLocalStorage<{ contactId: string; viewerId: string }>;
+  __llmStub?: { captures: LlmCapture[] };
+};
+export const llmContext = (g.__llmCtx ??= new AsyncLocalStorage());
+export function setLlmStub(on: boolean) {
+  if (process.env.NODE_ENV === "production") return;
+  g.__llmStub = on ? { captures: [] } : undefined;
+}
+export const llmStubCaptures = () => g.__llmStub?.captures ?? null;
+
+function stubAnswer(user: string, kind: "full" | "patch") {
+  const ref = user.match(/\[((?:email|insight)_[\w-]+|transcript_[\w-]+#\d+)\]/)?.[1];
+  if (kind === "patch") return { changeSummary: "Stub update.", summary: null, ops: [] };
+  // Misbehaves on purpose: also cites ids from outside the prompt (other teammates' sources,
+  // another contact's) so the test shows the server drops them before saving.
+  const foreign = ["email_110", "insight_003", "transcript_001#4"];
+  return {
+    summary: { text: "Stub summary used by the isolation test.", sources: ref ? [ref, ...foreign] : foreign },
+    sections: {
+      role: [
+        ...(ref ? [{ text: "Stub claim with a valid source.", sources: [ref] }] : []),
+        { text: "Stub claim citing only sources outside the prompt.", sources: foreign },
+        ...(ref ? [{ text: "Stub claim mixing a valid and foreign sources.", sources: [ref, ...foreign] }] : []),
+      ],
+    },
+    events: [{ title: "Stub event citing a foreign source", start: "2026-07-20", kind: "meeting", sources: ["email_110"] }],
+  };
+}
+
 export interface LlmResult {
   content: string;
   model: string;
@@ -193,6 +236,13 @@ export async function completeJson<T>(
   parse: (value: unknown) => T,
   opts: { maxTokens?: number; timeoutMs?: number } = {},
 ): Promise<{ value: T; model: string; tokensIn: number; tokensOut: number }> {
+  const stub = g.__llmStub;
+  if (stub) {
+    const kind = /^CURRENT PROFILE/.test(user) ? "patch" : "full";
+    const ctx = llmContext.getStore();
+    stub.captures.push({ contactId: ctx?.contactId ?? null, viewerId: ctx?.viewerId ?? null, kind, system, user });
+    return { value: parse(stubAnswer(user, kind)), model: "stub", tokensIn: 0, tokensOut: 0 };
+  }
   const callOpts = { maxTokens: opts.maxTokens ?? 6000, timeoutMs: opts.timeoutMs ?? 150_000 };
   const messages: { role: "system" | "user" | "assistant"; content: string }[] = [
     { role: "system", content: system },
@@ -210,9 +260,10 @@ export async function completeJson<T>(
   const queue = ready.length ? ready : all;
   let pi = 0;
   let tries = 0;
+  let waited = false;
   const failures: string[] = [];
 
-  for (let attempt = 0; attempt < queue.length + 4; attempt++) {
+  for (let attempt = 0; attempt < (queue.length + 4) * 2; attempt++) {
     const provider = queue[pi];
     let result: LlmResult;
     try {
@@ -235,6 +286,18 @@ export async function completeJson<T>(
       if (retryable && tries < 2) {
         tries++;
         await sleep(1500 * tries ** 2);
+        continue;
+      }
+      // Every model is rate-limited (often a per-minute token cap when several profiles build at
+      // once): wait once and go through the chain again before giving up.
+      if (!waited && (isQuota(msg) || failures.some(isQuota))) {
+        waited = true;
+        console.warn("[llm] every model is rate-limited; waiting 40s and trying again");
+        await sleep(40_000);
+        for (const p of queue) coolingUntil.delete(p.id);
+        failures.length = 0;
+        pi = 0;
+        tries = 0;
         continue;
       }
       if (failures.length) throw new LlmError(`No model could answer. ${[...failures, msg.slice(0, 140)].join(" · ")}`, retryable);

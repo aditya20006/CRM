@@ -25,13 +25,15 @@ export interface RefInfo {
   type: "email" | "transcript" | "note";
   date: string | null;
   label: string;
-  /** Whether the signed-in teammate may open it (their mailbox, their note, a meeting they attended). */
-  accessible: boolean;
 }
 
 export interface ContactState {
   contact: { id: string; name: string; email: string; company: string; title: string; phone: string };
   profile: Profile | null;
+  /** The signed-in teammate has no emails, meetings or notes with this contact. */
+  empty: boolean;
+  /** What this teammate's profile is built from. */
+  activity: { emails: number; meetings: number; notes: number; lastContact: string | null };
   version: number;
   updatedAt: string | null;
   lastChange: { summary: string; created_at: string; mode: string } | null;
@@ -93,7 +95,6 @@ export interface NoteRow {
 export interface SourceDetail {
   ref: string;
   type: "email" | "transcript" | "note";
-  accessible: boolean;
   owners: string[];
   title: string;
   date: string | null;
