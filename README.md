@@ -149,6 +149,19 @@ Every teammate gets their own profile of each contact, generated only from what 
 
 **Tests:** `node scripts/qa-isolation.mjs` (local dev server) resets, builds all nine profiles, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
 
+### Shared fact cache (cost without weaker isolation)
+
+Per-teammate profiles would otherwise re-read the same email once per teammate. Instead (`lib/facts.ts`, default; `PROFILE_PIPELINE=direct` restores the one-prompt build):
+
+1. **Extract once per source.** `ensureFacts` → `extractOne` reads ONE email, transcript or note (`renderEvidence` with a single id) and caches its facts in `source_facts`, keyed by source version. Facts cite only that source's own ids. Sources of up to 400 characters are stored verbatim as one fact, with no call. No access list is stored on a fact.
+2. **Filter first, then assemble.** `assemblyInput` asks `getVisibleContext` for the viewer's sources, keeps only their facts, and only then merges them into the build prompt (`assemblePrompt`). Every citation still passes `enforceProvenance`.
+3. **Audience cohorts.** `sourceAudiences` (`lib/visibility.ts`) computes who can see each source with the same gate. Sources with the same exact audience form a cohort; once a cohort's older facts pass `DIGEST_MIN_FACTS` (60) they are merged once into a `cohort_digests` row keyed by that audience. A digest is read only by a member of its audience, only while every covered source is still in that cohort unchanged; the newest 6 sources and the viewer's own notes always go in raw.
+4. **Updates without the model when nothing is new.** A new source's facts that only repeat an existing claim or event just add their source (`nearDuplicate` in `lib/agent.ts`: same point, no new number or date, no "no longer / moved / ended…" word). The model sees only the remaining facts, and the profile in compact form (full text only for the claims it must re-check).
+5. **Cheaper extraction.** Extraction runs with no reasoning budget and can use its own model (`OPENROUTER_EXTRACT_MODEL`, `GEMINI_EXTRACT_MODEL`).
+6. **Deletion.** Editing or deleting a note calls `forgetSource`: its facts and every digest that covered it are removed; profiles that cited it are re-checked as before, and History stays redacted.
+
+Tests: `node scripts/qa-isolation.mjs --stub` also checks that each extraction prompt holds exactly one source, that each digest covers only its audience's sources and is read only by its members, and builds Elena from a cold cache in both orders and concurrently ("cache poisoning"). `node scripts/cost-report.mjs before.costs.json after.costs.json` prints the before/after table from two real runs.
+
 **Source highlighting.** When a source opens, the sentences that best match the statement (shared key words and numbers) are highlighted and scrolled into view. It is deterministic and needs no model call.
 
 **Ordering.** Each claim carries `urgency` (`high` for a deadline within ~30 days, an ultimatum or an active blocker). Sections list urgent claims first, then newest first.

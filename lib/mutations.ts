@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { q, q1, rawQuery, ALL_TABLES, resetReadyFlag, ready } from "./db";
 import { enqueueChange, type Pair } from "./agent";
 import { canViewInsight, viewersOfEmail, viewersOfInsight, viewersOfMeeting } from "./visibility";
+import { forgetSource } from "./facts";
 import { insertEmails, insertLinks, insertMailboxes, insertMeetings } from "./seed";
 import { SEED, type LiveEvent, type SeedEmail, type SeedMeeting, type SeedTranscript } from "./seed-data";
 
@@ -162,6 +163,8 @@ export async function updateNote(id: string, text: string, byUserId: string, at?
     text.trim(),
     at ?? new Date().toISOString(),
   ]);
+  // Its old facts must never be read again; the new text is extracted on the next build.
+  await forgetSource(note.contact_id as string, id);
   const targets = (await viewersOfInsight(note)).map((viewerId) => ({ contactId: note.contact_id as string, viewerId }));
   await enqueueChange(targets, "note_updated", id, `${note.author_name} edited a note`);
   return targets;
@@ -182,6 +185,8 @@ export async function deleteNote(id: string, byUserId: string) {
   const targets = [...viewers].map((viewerId) => ({ contactId: note.contact_id as string, viewerId }));
   await enqueueChange(targets, "note_deleted", id, `${note.author_name} deleted a note`, { text: note.text });
   await q(`DELETE FROM insights WHERE id = $1`, [id]);
+  // Its facts, and any digest built from them, go with it.
+  await forgetSource(note.contact_id as string, id);
   return targets;
 }
 

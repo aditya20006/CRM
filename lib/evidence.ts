@@ -95,9 +95,29 @@ export interface EvidencePack {
 export async function buildEvidence(contact: Contact, viewerId: string, filter?: EvidenceFilter): Promise<EvidencePack> {
   const visible = await getVisibleContext(viewerId, contact.id);
   const narrow = (all: string[], only?: string[]) => (filter ? all.filter((id) => (only ?? []).includes(id)) : all);
-  const emailIds = narrow(visible.emailIds, filter?.emailIds);
-  const transcriptIds = narrow(visible.transcriptIds, filter?.transcriptIds);
-  const insightIds = narrow(visible.insightIds, filter?.insightIds);
+  const pack = await renderEvidence(
+    contact,
+    {
+      emailIds: narrow(visible.emailIds, filter?.emailIds),
+      transcriptIds: narrow(visible.transcriptIds, filter?.transcriptIds),
+      insightIds: narrow(visible.insightIds, filter?.insightIds),
+    },
+    { showEdits: Boolean(filter) },
+  );
+  return { visible, ...pack };
+}
+
+/**
+ * Renders exactly the sources it is given, with no visibility check of its own. Callers pass
+ * ids that already went through the gate (buildEvidence), or ONE source for fact extraction.
+ */
+export async function renderEvidence(
+  contact: Contact,
+  ids: { emailIds: string[]; transcriptIds: string[]; insightIds: string[] },
+  opts: { showEdits?: boolean } = {},
+): Promise<Omit<EvidencePack, "visible">> {
+  const { emailIds, transcriptIds, insightIds } = ids;
+  const filter = opts.showEdits;
   const users = await getUsers();
   const senders = await q<{ from_email: string; from_name: string }>(
     `SELECT DISTINCT ON (lower(from_email)) from_email, from_name FROM emails WHERE from_name NOT LIKE '%(%' ORDER BY lower(from_email)`,
@@ -197,7 +217,7 @@ export async function buildEvidence(contact: Contact, viewerId: string, filter?:
     }
   }
 
-  return { visible, text: parts.join("\n\n"), refs, counts };
+  return { text: parts.join("\n\n"), refs, counts };
 }
 
 /**

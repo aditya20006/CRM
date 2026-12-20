@@ -5,7 +5,8 @@ import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Cont
 import { getVisibleContext } from "./visibility";
 import { completeJson, llmConfigured, llmContext } from "./llm";
 import { keywords } from "./highlight";
-import { fullBuildPrompt, patchPrompt } from "./prompts";
+import { assemblePrompt, fullBuildPrompt, patchPrompt } from "./prompts";
+import { assemblyInput, newFacts, renderFact } from "./facts";
 import { NOISE_LABEL } from "./clean";
 import {
   LlmClaimSchema,
@@ -16,12 +17,15 @@ import {
   SECTION_KEYS,
   type CalEvent,
   type Claim,
+  type Fact,
   type Profile,
   type SectionKey,
   type VersionDiff,
 } from "./types";
 
 const LOCK_SECONDS = 240;
+/** "facts" (default): profiles are assembled from cached per-source facts. "direct": the older one-prompt build. */
+const PIPELINE = () => (process.env.PROFILE_PIPELINE === "direct" ? "direct" : "facts");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -130,12 +134,17 @@ function toClaim(
   };
 }
 
-function renderProfileForPatch(p: Profile) {
+/** With `focus`, claims outside it are shown as one short line (id, section, headline): enough to avoid duplicates. */
+function renderProfileForPatch(p: Profile, focus?: Set<string>) {
   const lines = [`SUMMARY: ${p.summary.text} (sources: ${p.summary.sources.join(", ") || "none"})`];
   for (const key of SECTION_KEYS) {
     lines.push(`## ${key}`);
     if (!p.sections[key].length) lines.push("(empty)");
     for (const c of p.sections[key]) {
+      if (focus && !focus.has(c.id)) {
+        lines.push(`[${c.id}] ${c.person ? `${c.person}: ` : ""}${c.label ?? c.text.split(/\s+/).slice(0, 12).join(" ")}`);
+        continue;
+      }
       lines.push(
         `[${c.id}] ${c.label ? `<${c.label}> ` : ""}${c.person ? `${c.person}: ` : ""}${c.text} (basis=${c.basis}; asOf=${c.asOf ?? "?"}; urgency=${c.urgency ?? "normal"}; sources: ${c.sources.join(", ") || "none"})`,
       );
@@ -185,6 +194,18 @@ function sameClaim(a: string, b: string) {
   const inter = [...A].filter((w) => B.has(w)).length;
   const jaccard = inter / Math.max(1, new Set([...A, ...B]).size);
   return jaccard >= 0.5 || (inter >= 6 && inter / Math.max(1, Math.min(A.size, B.size)) >= 0.55);
+}
+
+/** A fact repeats a claim: the same point, no number or date the claim lacks, no sign that something changed. */
+const CHANGE_WORDS = /\b(no longer|not|never|instead|replac\w*|mov\w*|switch\w*|chang\w*|ended|end|stepp\w*|cancel\w*|postpon\w*|delay\w*|resched\w*|now|new|former\w*|left|join\w*|promot\w*|hired|interim|acting|until)\b/gi;
+function nearDuplicate(claim: string, fact: string) {
+  if (!sameClaim(claim, fact)) return false;
+  const nums = (t: string) => new Set(t.toLowerCase().match(/\$?\d[\d,.]*[km%]?/g) ?? []);
+  const cn = nums(claim);
+  if ([...nums(fact)].some((n) => !cn.has(n))) return false;
+  const words = (t: string) => new Set((t.match(CHANGE_WORDS) ?? []).map((w) => w.toLowerCase()));
+  const cw = words(claim);
+  return [...words(fact)].every((w) => cw.has(w));
 }
 
 function findClaim(p: Profile, id: string): { section: SectionKey; index: number } | null {
@@ -336,10 +357,32 @@ function liftEvents(v: unknown): unknown {
 
 async function fullBuild(contact: Contact, pair: Pair, token: string, currentVersion: number, changes: Row[]) {
   const started = Date.now();
-  const evidence = await buildEvidence(contact, pair.viewerId);
-  const { system, user } = fullBuildPrompt(contact, today(), evidence.text);
+  let evidence: { refs: Set<string>; visible: { hash: string } };
+  let prompt: { system: string; user: string };
+  let built: string;
+  let digests: string[] = [];
+  if (PIPELINE() === "facts") {
+    // Facts of the sources this viewer can see, filtered before anything is merged.
+    const input = await assemblyInput(contact, pair.viewerId, today());
+    evidence = input;
+    digests = input.digests;
+    prompt = assemblePrompt(contact, today(), input.text);
+    const v = input.visible;
+    built = `Built from your ${v.emailIds.length} emails, ${v.transcriptIds.length} meetings and ${v.insightIds.length} notes (${input.facts} facts${digests.length ? `, ${digests.length} digest${digests.length > 1 ? "s" : ""}` : ""}).`;
+  } else {
+    const pack = await buildEvidence(contact, pair.viewerId);
+    evidence = pack;
+    prompt = fullBuildPrompt(contact, today(), pack.text);
+    const { emails, transcriptLines, notes, skippedEmails } = pack.counts;
+    built = `Built from your ${emails} emails, ${transcriptLines} transcript lines and ${notes} notes${
+      skippedEmails ? ` (${skippedEmails} automated emails filtered out)` : ""
+    }.`;
+  }
+  const { system, user } = prompt;
   await extendLock(pair, token);
-  const result = await completeJson(system, user, (v) => LlmFullSchema.parse(liftEvents(v)), { maxTokens: 10000 });
+  const result = await llmContext.run({ ...pair, purpose: "assemble", digests }, () =>
+    completeJson(system, user, (v) => LlmFullSchema.parse(liftEvents(v)), { maxTokens: 10000, purpose: "assemble" }),
+  );
   const version = currentVersion + 1;
   const profile = emptyProfile();
   const unverified = await unverifiedContactLines(contact);
@@ -365,10 +408,7 @@ async function fullBuild(contact: Contact, pair: Pair, token: string, currentVer
     sources: result.value.summary.sources.filter((s) => evidence.refs.has(s)),
     updatedIn: version,
   };
-  const { emails, transcriptLines, notes, skippedEmails } = evidence.counts;
-  const summary = `Built from your ${emails} emails, ${transcriptLines} transcript lines and ${notes} notes${
-    skippedEmails ? ` (${skippedEmails} automated emails filtered out)` : ""
-  }.`;
+  const summary = built;
   await saveVersion({
     pair,
     token,
@@ -412,6 +452,8 @@ async function incrementalUpdate(contact: Contact, pair: Pair, token: string, ro
   const llmChanges: Row[] = [];
   const ruleChanges: Row[] = [];
   const notes: string[] = [];
+  /** Notes that edit or correct something: always read by the model, never merged by rule. */
+  const forced = new Set<string>();
 
   for (const ch of changes) {
     if (ch.kind === "email_added") {
@@ -440,6 +482,7 @@ async function incrementalUpdate(contact: Contact, pair: Pair, token: string, ro
       }
       insightIds.push(ch.ref_id);
       llmChanges.push(ch);
+      if (ch.kind === "note_updated" || n.target_claim_id) forced.add(ch.ref_id);
       if (ch.kind === "note_updated") {
         const citing = SECTION_KEYS.flatMap((k) => profile.sections[k]).filter((c) => c.sources.includes(ch.ref_id));
         if (citing.length)
@@ -508,16 +551,54 @@ async function incrementalUpdate(contact: Contact, pair: Pair, token: string, ro
   let tokensIn = 0;
   let tokensOut = 0;
   let changeSummary = "";
+  let sourcesLinked = 0;
   if (llmChanges.length || recheck.length) {
-    const evidence = llmChanges.length
-      ? await buildEvidence(contact, pair.viewerId, { emailIds, transcriptIds, insightIds })
-      : { text: "", refs: new Set<string>() };
+    let evidence: { text: string; refs: Set<string> } = { text: "", refs: new Set<string>() };
+    if (llmChanges.length && PIPELINE() === "facts") {
+      // Facts of the new sources (extracted once, shared by everyone who can see them).
+      const nf = await newFacts(contact, pair.viewerId, [...emailIds, ...transcriptIds, ...insightIds], today());
+      // A fact that only repeats an existing claim or event just adds its source: no model call.
+      const remaining: Fact[] = [];
+      for (const f of nf.facts) {
+        if (forced.has(f.sourceId)) {
+          remaining.push(f);
+          continue;
+        }
+        if (f.event) {
+          const fe = f.event;
+          const twin = (profile.events ?? []).find((e) => e.start === fe.start && sameClaim(e.title, fe.title));
+          if (!twin) {
+            remaining.push(f);
+            continue;
+          }
+          const add = f.refs.filter((r) => !twin.sources.includes(r));
+          twin.sources.push(...add);
+          sourcesLinked += add.length;
+          continue;
+        }
+        const twin = SECTION_KEYS.flatMap((k) => profile.sections[k]).find((c) => nearDuplicate(c.text, f.text));
+        if (!twin) {
+          remaining.push(f);
+          continue;
+        }
+        const add = f.refs.filter((r) => !twin.sources.includes(r));
+        twin.sources.push(...add);
+        if ((f.asOf ?? "") > (twin.asOf ?? "")) twin.asOf = f.asOf;
+        sourcesLinked += add.length;
+      }
+      evidence = { text: remaining.map(renderFact).join("\n"), refs: new Set(remaining.flatMap((f) => f.refs)) };
+    } else if (llmChanges.length) {
+      evidence = await buildEvidence(contact, pair.viewerId, { emailIds, transcriptIds, insightIds });
+    }
     const evidenceText = [evidence.text, retracted].filter(Boolean).join("\n\n");
     if (evidence.refs.size || recheck.length) {
       const toCheck = llmChanges.length ? claimsToCheck(profile, contact, evidence.text) : [];
-      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile), evidenceText, notes, toCheck.map((c) => c.line));
+      const focus = PIPELINE() === "facts" ? new Set(toCheck.map((c) => c.id)) : undefined;
+      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile, focus), evidenceText, notes, toCheck.map((c) => c.line));
       await extendLock(pair, token);
-      const result = await completeJson(system, user, (v) => LlmPatchSchema.parse(v), { maxTokens: 6000 });
+      const result = await llmContext.run({ ...pair, purpose: "patch" }, () =>
+        completeJson(system, user, (v) => LlmPatchSchema.parse(v), { maxTokens: 6000, purpose: "patch" }),
+      );
       model = result.model;
       tokensIn = result.tokensIn;
       tokensOut = result.tokensOut;
@@ -638,10 +719,13 @@ async function incrementalUpdate(contact: Contact, pair: Pair, token: string, ro
     return;
   }
 
+  if (diffSize(diff) === 0 && sourcesLinked > 0 && !changeSummary) {
+    changeSummary = `Linked ${sourcesLinked} new source${sourcesLinked > 1 ? "s" : ""} to points already in the profile.`;
+  }
   if (diffSize(diff) === 0 && citationsDropped > 0 && !changeSummary) {
     changeSummary = "Removed citations to your deleted note; the claims they backed are still supported elsewhere.";
   }
-  if (diffSize(diff) === 0 && citationsDropped === 0) {
+  if (diffSize(diff) === 0 && citationsDropped === 0 && sourcesLinked === 0) {
     await markChanges(
       processed.map((c) => c.id),
       "done",

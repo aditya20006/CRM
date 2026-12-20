@@ -131,3 +131,44 @@ To change an event (new date, cancelled), remove it and add the corrected one.`;
   }${review.length ? `\n\nCLAIMS TO CHECK (return a review verdict for each)\n${review.join("\n")}` : ""}`;
   return { system, user };
 }
+
+/* ------------------------------------------------------------------ */
+/* Fact pipeline: extract per source, digest per audience, assemble.    */
+/* ------------------------------------------------------------------ */
+
+/** Reads ONE source. Kept short: it runs once per source, so every line here is paid for many times. */
+export function extractPrompt(contact: Contact, today: string, source: string) {
+  const first = contact.name.split(" ")[0];
+  const system = `You extract facts about ${contact.name} (${contact.title}, ${contact.company}) from ONE source for a sales CRM. Today is ${today}.
+- Use only this source. Cite ids exactly as inside its square brackets (an email id, a transcript id with "#" and the line number, or a note id).
+- Each fact: one specific sentence (names, numbers, dates, tools), at most 30 words, about ${first} by name or "they". Only what is about ${first} or how to work with people around them.
+- Worth keeping: role, scope and authority; people around them; goals; concerns and blockers; how they like to work; lasting rapport details they volunteered; changes (old -> new); open questions; our team's notes and corrections.
+- Never record health, family problems, religion, politics or finances. Travel and absences are events only, never with the reason.
+- Transcript speaker labels are unverified: lines from unidentified speakers are not ${first}'s words.
+- basis: "contact" (${first} said it), "colleague" (someone else at ${contact.company}), "teammate" (our team), "correction" (a teammate CORRECTION). section: role|relationships|goals|concerns|communication|personal|changes|openQuestions. asOf: the source date.
+- events: every dated item (call, demo, workshop, deadline, go-live, kickoff, freeze window, absence). Resolve relative dates against the source date. kind "away" only when ${first} is unreachable; business windows are "deadline".
+- Nothing useful: return empty lists.
+Return ONLY JSON: {"facts": [{"text": string, "section": string, "basis": string, "confidence": "high"|"medium"|"low", "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal", "sources": string[]}], "events": [${EVENT_SHAPE}]}`;
+  return { system, user: `SOURCE\n\n${source}` };
+}
+
+/** Merges older facts of ONE audience (teammates who can all see every source in it). */
+export function digestPrompt(contact: Contact, facts: string) {
+  const system = `You compress facts about ${contact.name} (${contact.company}) for a sales CRM into a shorter list.
+- Keep every distinct, still-useful fact. Merge facts that say the same thing and union their sources.
+- When facts conflict, the newest (by date) is current; keep the older one only as a "changes" statement (old -> new, when).
+- Cite only ids that appear in the brackets of the facts below. Never invent ids. Keep names, numbers and dates.
+- Aim for about half as many statements as facts.
+Return ONLY JSON: {"statements": [{"text": string, "section": string, "basis": string, "confidence": string, "asOf": "YYYY-MM-DD", "person": string|null, "urgency": "high"|"normal", "sources": string[]}]}`;
+  return { system, user: `FACTS\n${facts}` };
+}
+
+/** Full build from facts: same rules and output as fullBuildPrompt, smaller evidence. */
+export function assemblePrompt(contact: Contact, today: string, facts: string) {
+  const { system } = fullBuildPrompt(contact, today, "");
+  const user = `FACTS FOR ${contact.name.toUpperCase()}
+Each line was extracted from one email, meeting or note and starts with its source ids, date and who said it ("contact", "colleague", "teammate", "correction"). Cite those ids. Digest lines merge several older sources.
+
+${facts}`;
+  return { system, user };
+}

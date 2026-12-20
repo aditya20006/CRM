@@ -131,3 +131,29 @@ export async function canOpenSource(viewerId: string, ref: string): Promise<bool
   const note = await q1<{ user_id: string }>(`SELECT user_id FROM insights WHERE id = $1 AND deleted_at IS NULL`, [ref]);
   return Boolean(note && canViewInsight(viewerId, note));
 }
+
+/* ---------------- Audiences: who can see each source (for shared caches) ---------------- */
+
+/** Source id as cached facts use it: email id, transcript id (not line) or note id. */
+export const sourceOfRef = (ref: string) => ref.split("#")[0];
+
+/**
+ * For every source linked to the contact, the exact set of teammates who can see it, computed
+ * with getVisibleContext and nothing else. Nothing is stored: a mailbox, attendee or note change
+ * shows up on the next call. A shared cache entry (a cohort digest) may only be read by a
+ * teammate in its audience, and only covers sources whose audience is exactly that set.
+ */
+export async function sourceAudiences(contactId: string): Promise<Map<string, string[]>> {
+  const users = await q<{ id: string }>(`SELECT id FROM users ORDER BY id`);
+  const out = new Map<string, string[]>();
+  for (const u of users) {
+    const v = await getVisibleContext(u.id, contactId);
+    for (const id of [...v.emailIds, ...v.transcriptIds, ...v.insightIds]) {
+      if (!out.has(id)) out.set(id, []);
+      out.get(id)!.push(u.id);
+    }
+  }
+  return out;
+}
+
+export const audienceKey = (viewers: string[]) => [...viewers].sort().join(",");

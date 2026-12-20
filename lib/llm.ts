@@ -9,15 +9,28 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * When on, completeJson records every prompt with the profile it was built for and
  * returns a canned answer instead of calling a model. Kept on globalThis so every
  * route bundle in the dev server shares one switch and one capture list. */
-export interface LlmCapture {
-  contactId: string | null;
+/** What a model call is for. Extraction reads one source; digest one audience; assemble and patch one viewer. */
+export type LlmPurpose = "extract" | "digest" | "assemble" | "patch";
+
+/** Who a model call is for: a profile (viewer + contact), one source, or one audience. */
+export interface LlmCallContext {
+  contactId: string;
   viewerId: string | null;
+  purpose?: LlmPurpose;
+  /** extract: the one source in the prompt. */
+  sourceId?: string;
+  /** digest: the audience key; assemble/patch: the digests the prompt was built from. */
+  audience?: string;
+  digests?: string[];
+}
+export interface LlmCapture extends Omit<LlmCallContext, "purpose"> {
   kind: "full" | "patch";
+  purpose: LlmPurpose;
   system: string;
   user: string;
 }
 const g = globalThis as unknown as {
-  __llmCtx?: AsyncLocalStorage<{ contactId: string; viewerId: string }>;
+  __llmCtx?: AsyncLocalStorage<LlmCallContext>;
   __llmStub?: { captures: LlmCapture[] };
 };
 export const llmContext = (g.__llmCtx ??= new AsyncLocalStorage());
@@ -27,12 +40,55 @@ export function setLlmStub(on: boolean) {
 }
 export const llmStubCaptures = () => g.__llmStub?.captures ?? null;
 
-function stubAnswer(user: string, kind: "full" | "patch") {
+/** Calls and tokens per purpose since the last reset (cost reporting; kept per process). */
+type Usage = Record<string, { calls: number; tokensIn: number; tokensOut: number }>;
+const usageStore = globalThis as unknown as { __llmUsage?: Usage };
+export function llmUsage(reset = false): Usage {
+  const out = usageStore.__llmUsage ?? {};
+  if (reset) usageStore.__llmUsage = {};
+  return out;
+}
+function recordUsage(purpose: string, tokensIn: number, tokensOut: number) {
+  const u = (usageStore.__llmUsage ??= {});
+  const p = (u[purpose] ??= { calls: 0, tokensIn: 0, tokensOut: 0 });
+  p.calls++;
+  p.tokensIn += tokensIn;
+  p.tokensOut += tokensOut;
+}
+
+/** Fact lines as facts.ts renders them: "[ref][ref] text". */
+function stubFactLines(text: string) {
+  const out: { refs: string[]; text: string }[] = [];
+  for (const line of text.split("\n")) {
+    const m = /^((?:\[[^\]\s]+\])+)\s+(.+)$/.exec(line.trim());
+    if (m) out.push({ refs: [...m[1].matchAll(/\[([^\]]+)\]/g)].map((x) => x[1]), text: m[2].slice(0, 240) });
+  }
+  return out;
+}
+
+function stubAnswer(user: string, purpose: LlmPurpose) {
   const ref = user.match(/\[((?:email|insight)_[\w-]+|transcript_[\w-]+#\d+)\]/)?.[1];
-  if (kind === "patch") return { changeSummary: "Stub update.", summary: null, ops: [] };
+  // Ids from other sources, so the tests show the server drops them.
+  const foreign = ["email_110", "insight_003", "transcript_001#4"];
+  if (purpose === "extract") {
+    // Echo: one fact per line of the source (up to 6), plus one citing another source.
+    const lines = user.split("\n").map((l) => l.trim()).filter((l) => l.length > 25 && !/^(##|EXTRACT|SOURCE|Invitees|Speaker labels)/.test(l));
+    const own = user.match(/\[([^\]]+)\]/g)?.map((x) => x.slice(1, -1)) ?? [];
+    const facts = lines.slice(0, 6).map((l) => {
+      const lineRef = /^\[([^\]]+)\]/.exec(l)?.[1];
+      return { text: l.replace(/^\[[^\]]+\]\s*/, "").slice(0, 200), sources: [lineRef ?? own[0]].filter(Boolean), basis: "teammate", confidence: "medium" };
+    });
+    return { facts: [...facts, { text: "Stub fact citing another source.", sources: foreign.filter((f) => !own.includes(f)) }], events: [] };
+  }
+  const facts = stubFactLines(user);
+  if (purpose === "digest")
+    return { statements: [...facts.slice(0, 40).map((f) => ({ text: f.text, sources: f.refs })), { text: "Stub digest line citing another audience's source.", sources: foreign }] };
+  if (purpose === "patch") {
+    const fresh = stubFactLines(user.split("NEW OR CHANGED EVIDENCE")[1] ?? "");
+    return { changeSummary: "Stub update.", summary: null, ops: fresh.slice(0, 10).map((f) => ({ op: "add", section: "goals", claim: { text: f.text, sources: f.refs } })) };
+  }
   // Misbehaves on purpose: also cites ids from outside the prompt (other teammates' sources,
   // another contact's) so the test shows the server drops them before saving.
-  const foreign = ["email_110", "insight_003", "transcript_001#4"];
   return {
     summary: { text: "Stub summary used by the isolation test.", sources: ref ? [ref, ...foreign] : foreign },
     sections: {
@@ -41,6 +97,8 @@ function stubAnswer(user: string, kind: "full" | "patch") {
         { text: "Stub claim citing only sources outside the prompt.", sources: foreign },
         ...(ref ? [{ text: "Stub claim mixing a valid and foreign sources.", sources: [ref, ...foreign] }] : []),
       ],
+      // Echo of the facts it was given, so leak checks see exactly what reached this viewer.
+      goals: facts.slice(0, 60).map((f) => ({ text: f.text, sources: f.refs })),
     },
     events: [{ title: "Stub event citing a foreign source", start: "2026-07-20", kind: "meeting", sources: ["email_110"] }],
   };
@@ -76,12 +134,15 @@ interface Provider {
   extra: Record<string, unknown>;
 }
 
-function providers(): Provider[] {
+function providers(purpose: LlmPurpose = "assemble"): Provider[] {
   const list: Provider[] = [];
+  // Extraction reads one source at a time: a cheaper model, and no reasoning budget.
+  const extract = purpose === "extract";
   const geminiKey = process.env.GEMINI_API_KEY;
   if (geminiKey) {
     // Google's newest models are often overloaded (503), so several are tried in turn.
     const models = [
+      ...(extract && process.env.GEMINI_EXTRACT_MODEL ? [process.env.GEMINI_EXTRACT_MODEL] : []),
       process.env.GEMINI_MODEL || "gemini-3.8-flash",
       ...(process.env.GEMINI_FALLBACK_MODELS ?? "gemini-3.6-flash,gemini-3.5-flash,gemini-flash-latest").split(","),
     ]
@@ -95,17 +156,17 @@ function providers(): Provider[] {
         key: geminiKey,
         model,
         // Thinking on "low": enough to weigh context, fast enough for live updates.
-        extra: { reasoning_effort: process.env.GEMINI_REASONING || "low" },
+        extra: { reasoning_effort: (extract && process.env.GEMINI_EXTRACT_REASONING) || process.env.GEMINI_REASONING || "low" },
       });
     }
   }
   if (process.env.OPENROUTER_API_KEY) {
-    const model = process.env.OPENROUTER_MODEL || "openrouter/free";
+    const model = (extract && process.env.OPENROUTER_EXTRACT_MODEL) || process.env.OPENROUTER_MODEL || "openrouter/free";
     const fallbacks = (process.env.OPENROUTER_FALLBACK_MODELS || "")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const budget = reasoningBudget();
+    const budget = extract ? 0 : reasoningBudget();
     list.push({
       id: "openrouter",
       kind: "openrouter",
@@ -130,7 +191,7 @@ export function llmConfigured() {
 }
 
 export function modelName() {
-  return providers()[0]?.model ?? "not configured";
+  return providers("assemble")[0]?.model ?? "not configured";
 }
 
 function reasoningBudget() {
@@ -236,14 +297,24 @@ export async function completeJson<T>(
   system: string,
   user: string,
   parse: (value: unknown) => T,
-  opts: { maxTokens?: number; timeoutMs?: number } = {},
+  opts: { maxTokens?: number; timeoutMs?: number; purpose?: LlmPurpose } = {},
 ): Promise<{ value: T; model: string; tokensIn: number; tokensOut: number }> {
   const stub = g.__llmStub;
+  const ctx = llmContext.getStore();
+  const purpose: LlmPurpose = opts.purpose ?? ctx?.purpose ?? (/^CURRENT PROFILE/.test(user) ? "patch" : "assemble");
   if (stub) {
-    const kind = /^CURRENT PROFILE/.test(user) ? "patch" : "full";
-    const ctx = llmContext.getStore();
-    stub.captures.push({ contactId: ctx?.contactId ?? null, viewerId: ctx?.viewerId ?? null, kind, system, user });
-    return { value: parse(stubAnswer(user, kind)), model: "stub", tokensIn: 0, tokensOut: 0 };
+    stub.captures.push({
+      contactId: ctx?.contactId ?? "",
+      viewerId: ctx?.viewerId ?? null,
+      sourceId: ctx?.sourceId,
+      audience: ctx?.audience,
+      digests: ctx?.digests,
+      kind: purpose === "patch" ? "patch" : "full",
+      purpose,
+      system,
+      user,
+    });
+    return { value: parse(stubAnswer(user, purpose)), model: "stub", tokensIn: 0, tokensOut: 0 };
   }
   const callOpts = { maxTokens: opts.maxTokens ?? 6000, timeoutMs: opts.timeoutMs ?? 150_000 };
   const messages: { role: "system" | "user" | "assistant"; content: string }[] = [
@@ -255,7 +326,7 @@ export async function completeJson<T>(
   let lastError: Error | null = null;
   let repaired = false;
 
-  const all = providers();
+  const all = providers(purpose);
   if (!all.length) throw new LlmError("No model is configured. Add GEMINI_API_KEY or OPENROUTER_API_KEY.", false);
   // Skip providers that recently ran out of quota, unless every one has.
   const ready = all.filter((p) => (coolingUntil.get(p.id) ?? 0) < Date.now());
@@ -309,6 +380,7 @@ export async function completeJson<T>(
     tokensOut += result.tokensOut;
     try {
       const value = parse(extractJson(result.content));
+      recordUsage(purpose, tokensIn, tokensOut);
       return { value, model: result.model, tokensIn, tokensOut };
     } catch (err) {
       lastError = err as Error;

@@ -11,6 +11,8 @@ interface Db {
 const g = globalThis as unknown as {
   __profileDb?: Promise<Db>;
   __profileDbReady?: Promise<void>;
+  /** The schema the ready promise was made for: a changed schema (new code, same process) runs init again. */
+  __profileDbSchema?: string;
 };
 
 async function createDb(): Promise<Db> {
@@ -80,6 +82,22 @@ const SCHEMA = [
     label text, payload jsonb, status text NOT NULL DEFAULT 'pending', detail text, version int,
     created_at timestamptz DEFAULT now(), processed_at timestamptz)`,
   `CREATE INDEX IF NOT EXISTS viewer_changes_pair ON viewer_changes (contact_id, viewer_id, status)`,
+  // Fact cache: what one source says about one contact, extracted once and shared by every
+  // teammate who can see that source. No access list is stored: visibility is computed at
+  // assembly time (lib/visibility.ts), so a mailbox or attendee change applies immediately.
+  `CREATE TABLE IF NOT EXISTS source_facts (
+    id text PRIMARY KEY, contact_id text NOT NULL, source_id text NOT NULL, source_version text NOT NULL,
+    data jsonb NOT NULL, extracted_at timestamptz DEFAULT now())`,
+  `CREATE INDEX IF NOT EXISTS source_facts_src ON source_facts (contact_id, source_id)`,
+  `CREATE TABLE IF NOT EXISTS source_extractions (
+    contact_id text NOT NULL, source_id text NOT NULL, source_version text NOT NULL, facts int NOT NULL,
+    model text, tokens_in int DEFAULT 0, tokens_out int DEFAULT 0, extracted_at timestamptz DEFAULT now(),
+    PRIMARY KEY (contact_id, source_id))`,
+  // One digest per audience (the exact set of teammates who can see every source in it).
+  `CREATE TABLE IF NOT EXISTS cohort_digests (
+    contact_id text NOT NULL, audience text NOT NULL, covers jsonb NOT NULL, data jsonb NOT NULL,
+    model text, tokens_in int DEFAULT 0, tokens_out int DEFAULT 0, created_at timestamptz DEFAULT now(),
+    PRIMARY KEY (contact_id, audience))`,
   `CREATE TABLE IF NOT EXISTS applied_live_events (event_id text PRIMARY KEY, applied_at timestamptz DEFAULT now())`,
   `CREATE TABLE IF NOT EXISTS app_meta (key text PRIMARY KEY, value text)`,
 ];
@@ -96,6 +114,9 @@ export const ALL_TABLES = [
   "viewer_profiles",
   "viewer_profile_versions",
   "viewer_changes",
+  "source_facts",
+  "source_extractions",
+  "cohort_digests",
   "applied_live_events",
   "app_meta",
 ];
@@ -117,6 +138,11 @@ async function init() {
 
 /** Ensures schema + seed data exist. Safe to call on every request. */
 export function ready(): Promise<void> {
+  const schema = SCHEMA.join("\n");
+  if (g.__profileDbSchema !== schema) {
+    g.__profileDbReady = undefined;
+    g.__profileDbSchema = schema;
+  }
   if (!g.__profileDbReady) {
     g.__profileDbReady = init().catch((err) => {
       g.__profileDbReady = undefined;

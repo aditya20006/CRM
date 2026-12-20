@@ -90,6 +90,33 @@ export const LlmEventSchema = z.object({
   sources: sourcesSchema.default([]),
 });
 
+/** One source's facts about one contact (fact extraction reads exactly one source). */
+export const LlmFactsSchema = z.object({
+  facts: z.array(z.unknown()).catch([]).default([]),
+  events: z.array(z.unknown()).catch([]).default([]),
+});
+/** A claim-shaped fact plus the profile section it most likely belongs to. */
+export const LlmFactSchema = LlmClaimSchema.extend({
+  section: z.string().nullish().transform((v) => ((SECTION_KEYS as readonly string[]).includes(v ?? "") ? (v as SectionKey) : null)).catch(null),
+});
+/** A cohort digest: older facts of one audience, merged. */
+export const LlmDigestSchema = z.object({ statements: z.array(z.unknown()).catch([]).default([]) });
+
+/** A cached fact, as stored in source_facts.data. */
+export interface Fact {
+  id: string;
+  sourceId: string;
+  text: string;
+  refs: string[];
+  section: SectionKey | null;
+  basis: string;
+  confidence: string;
+  asOf: string | null;
+  person: string | null;
+  /** Set for a dated item; the text then describes it. */
+  event?: { title: string; start: string; end: string | null; time: string | null; kind: string; detail: string | null };
+}
+
 export interface CalEvent {
   id: string;
   title: string;
