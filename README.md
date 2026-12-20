@@ -25,7 +25,7 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
 |---|---|---|
 | `OPENROUTER_API_KEY` | yes | Free key from https://openrouter.ai/keys |
 | `OPENROUTER_BASE_URL` | no | Any OpenAI-compatible endpoint. Default `https://openrouter.ai/api/v1`. Point it at Ollama (`http://localhost:11434/v1`), Groq, etc. to swap providers. |
-| `OPENROUTER_MODEL` | no | Default `nvidia/nemotron-3.5-super-vl:free`. Avoid `openrouter/free` as the primary: it can route to 1–2B models. |
+| `OPENROUTER_MODEL` | no | Recommended `z-ai/glm-5.3:free`, with `nvidia/nemotron-3.5-super-vl:free` in `OPENROUTER_FALLBACK_MODELS`; on the seed data GLM-5.3 returned every section, label and calendar entry. Avoid `openrouter/free` as the primary: it can route to 1–2B models. |
 | `OPENROUTER_FALLBACK_MODELS` | no | Comma-separated models OpenRouter tries if the primary is overloaded. |
 | `GEMINI_API_KEY` | no | Google AI Studio key. When set, Gemini is the automatic backup when OpenRouter fails or runs out of quota. |
 | `LLM_PRIMARY` | no | `openrouter` (default) or `gemini`: which provider answers first. |

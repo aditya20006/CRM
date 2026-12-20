@@ -323,12 +323,23 @@ async function markChanges(ids: number[], status: string, detail: string | null,
 /* Full build: one LLM call over what THIS viewer can see.             */
 /* ------------------------------------------------------------------ */
 
+/** Some models nest the "events" list inside "sections"; move it to the top level instead of losing it. */
+function liftEvents(v: unknown): unknown {
+  if (!v || typeof v !== "object") return v;
+  const o = v as { events?: unknown; sections?: Record<string, unknown> };
+  const nested = o.sections?.events;
+  if (!Array.isArray(nested)) return v;
+  const { events: _, ...sections } = o.sections!;
+  const top = Array.isArray(o.events) ? o.events : [];
+  return { ...o, sections, events: [...top, ...nested] };
+}
+
 async function fullBuild(contact: Contact, pair: Pair, token: string, currentVersion: number, changes: Row[]) {
   const started = Date.now();
   const evidence = await buildEvidence(contact, pair.viewerId);
   const { system, user } = fullBuildPrompt(contact, today(), evidence.text);
   await extendLock(pair, token);
-  const result = await completeJson(system, user, (v) => LlmFullSchema.parse(v), { maxTokens: 10000 });
+  const result = await completeJson(system, user, (v) => LlmFullSchema.parse(liftEvents(v)), { maxTokens: 10000 });
   const version = currentVersion + 1;
   const profile = emptyProfile();
   const unverified = await unverifiedContactLines(contact);
