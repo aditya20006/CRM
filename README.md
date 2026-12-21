@@ -1,9 +1,20 @@
 # Contact Profile Agent
 
-A CRM side panel that turns a contact's emails, meeting transcripts and teammate notes into a structured, cited profile a salesperson can read in two minutes before a call, and keeps it current as new activity arrives. Every teammate gets their own profile, built only from what they are allowed to see.
+A CRM side panel that turns a contact's emails, meeting transcripts and notes into a structured, cited profile a salesperson can read in two minutes before a call, and keeps it current as new activity arrives. Every teammate gets their own profile of each contact, built only from what they are allowed to see: the emails in their own mailbox, the meetings they attended and their own notes.
 
-- **Live demo:** https://contact-profile-agent.vercel.app (sign-in password shared separately).
-- **Stack:** Next.js 16 (App Router, TypeScript, Tailwind v4), Postgres (Neon in production, embedded PGlite locally), OpenRouter for the model (GLM-5.3, with Nemotron and Gemma as fallbacks) and Google Gemini as the automatic backup.
+**Highlights**
+
+- **Per-teammate isolation, enforced in code.** One visibility gate filters sources before any prompt exists, and every citation is checked again after the model answers. A teammate's profile can't contain anything they can't open.
+- **Citations checked after every model call.** Unknown or invisible source ids are dropped, and claims left without a source are discarded.
+- **Near-zero model calls for noise and deletes.** Auto-replies, notifications and note deletions are handled by rules; new activity is a small patch, never a rebuild.
+- **Never a broken profile.** Queue plus per-profile lease locks, retries, a fallback chain of models, and the last good version stays live if everything fails.
+- **Tested against leaks.** A stub model that deliberately cites other teammates' sources runs the full isolation suite with no model quota (`npm test`).
+
+![Call brief for Marcus Vance](docs/images/profile.jpg)
+![Source drawer with the supporting sentence highlighted](docs/images/source-drawer.jpg)
+
+- **Live demo:** https://contact-profile-agent.vercel.app (sign-in password shared separately). All nine profiles are pre-built, so browsing costs no model calls; replaying live events and corrections do use the model (free tier, about 50 requests a day, so updates can take a minute).
+- **Stack:** Next.js 16 (App Router, TypeScript, Tailwind v4), Postgres (Neon in production, embedded PGlite locally), OpenRouter for the model (`z-ai/glm-5.3:free`, with Nemotron and Gemma as fallbacks) and Google Gemini as the automatic backup.
 - **Deploying:** see [DEPLOY.md](DEPLOY.md) for step-by-step instructions (GitHub → Vercel → Neon → OpenRouter).
 
 ---
@@ -14,9 +25,11 @@ Requirements: Node.js 20+.
 
 ```bash
 npm install
-cp .env.example .env      # then paste an OpenRouter and/or Gemini key
+cp .env.example .env      # Windows: copy .env.example .env
 npm run dev               # http://localhost:3000
 ```
+
+Then paste an OpenRouter key, a Gemini key, or both into `.env` (either one alone is enough).
 
 No database setup is needed locally. With `DATABASE_URL` empty, the app starts an embedded Postgres (PGlite) in `./.data` and loads `data/seed.json` (the provided `contact-profile-seed-data.json`, unchanged) on first request. Delete `.data/` (or use **Reset** in the sidebar) to start over.
 
@@ -34,8 +47,8 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
 | `GEMINI_REASONING` | no | Gemini thinking effort, `low` by default. |
 | `OPENROUTER_REASONING_TOKENS` | no | Cap on reasoning-model "thinking" tokens (default 1500; `0` disables). Without a cap, free reasoning models can spend the whole budget thinking and return nothing. |
 | `DATABASE_URL` | prod only | Postgres connection string. Set automatically by the Vercel ↔ Neon integration. |
-| `DEMO_PASSWORD` | prod | Shared sign-in password. Empty locally means you sign in by picking a teammate. |
-| `SESSION_SECRET` | prod | Signs the session cookie (HMAC). |
+| `DEMO_PASSWORD` | in production | Shared sign-in password. Locally (`npm run dev`) leave it empty to sign in by picking a teammate; in production sign-in is refused without it. |
+| `SESSION_SECRET` | in production | Signs the session cookie (HMAC). Any long random string; production refuses sign-in without it. |
 
 ---
 
@@ -142,7 +155,7 @@ Stable claim ids let patches target exact claims, let corrections attach to a cl
 | Note deleted | Rules: drop the citation; drop claims left with no sources. | 0 (a re-check only if a claim partly relied on it) |
 | Nothing visible changed | The profile's cache key (hash of its visible sources) is unchanged, so nothing runs. | 0 |
 
-A first build of all profiles is 8 calls (Maya has no activity with Jordan); the 7 live events cost about 6–7. Every call's tokens, model and duration are stored on the version and shown in **History**. A full **Rebuild** is in the ⋯ menu.
+A first build of all profiles is 8 calls (Maya has no activity with Jordan). The 7 live events cost 6–7 calls with **Sync all**, because events that reach the same profile together are coalesced into one patch; synced one at a time they cost about 9 (2 + 0 + 3 + 1 + 0 + 1 + 2, plus a possible re-check after the note deletion). Every call's tokens, model and duration are stored on the version and shown in **History**. A full **Rebuild** is in the ⋯ menu.
 
 ---
 
@@ -153,7 +166,7 @@ A first build of all profiles is 8 calls (Maya has no activity with Jordan); the
 - **Who said it.** Senders are labelled relative to the contact (the contact / their colleague / our teammate), so "Rachel said they're a GCP shop" is not recorded as Marcus's view. Claims carry a `basis`, shown as *Said by Marcus*, *From their team*, *From our team* or *Team correction*.
 - **Unverified speakers.** Transcript labels such as `Marcus`, `Speaker 2` and `MHS-ConfRoom-3B` are tagged as *label matches the contact; unverified* or *unidentified speaker*. The prompt forbids attributing unidentified lines to the contact, and the source viewer shows the same caveat.
 - **Multi-mailbox copies.** One `rfcMessageId` is one email, stored once. Mailbox copies live in `email_mailboxes`, so three copies never count as three confirmations.
-- **Contradictions and time.** Precedence: team corrections > team notes > the contact's newest first-hand statements > older statements > what others said. A newer first-hand statement beats an older note (for example, the CISO email beats the interim-InfoSec note). Superseded facts leave the main sections and are kept in **What has changed** (GCP → Azure, June 2026).
+- **Contradictions and time.** Team corrections win. Otherwise the newest evidence is current, with notes ahead of older emails and transcripts: a teammate note outranks what came before it, but a later first-hand statement from the contact outranks an older note (the CISO email beats the interim-InfoSec note). What other people said about the contact never outranks the contact's own words. Superseded facts leave the main sections and are kept in **What has changed** (GCP → Azure, June 2026).
 - **Speculation.** Rumours (for example "might be leaving") are never stated as fact. At most they appear as an unverified open question, and they disappear when the note is deleted.
 - **Deletions and edits.** A deleted note is removed from the database. Claims that cited only that note are dropped by rule, with no model call; claims that also had other sources are re-checked by a patch call. History redacts the deleted note's text, so it is never repeated anywhere. An edited note is treated as new evidence and re-read.
 - **No padding.** Empty sections stay empty with a neutral message. One-off events (a conference, an OOO) are not turned into traits.
@@ -181,27 +194,28 @@ The stretch goal asks how a *shared* profile can show citations without leaking 
 - **Empty state.** With no shared activity (Maya and Jordan) the profile is "No shared activity yet", with no model call and no History.
 - **Cache.** Each profile stores a hash of its visible source ids and versions; it is regenerated only when that hash changes.
 
-**Tests** (`scripts/qa-isolation.mjs`, against a local dev server):
+**Tests** (`scripts/qa-isolation.mjs`). Start `npm run dev` in one terminal, then run these in another; each resets the local database first:
 
-- `node scripts/qa-isolation.mjs`: resets, builds all nine profiles with the real model, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
-- `--stub`: the same isolation checks with a stub model that echoes everything it is given and deliberately cites other teammates' sources, so a leak or a missing provenance check cannot hide. No model quota needed.
-- `--g1 --stub`: rebuilds Elena in both orders and concurrently, checking nobody's output cites a source they can't see.
+- `npm test` (same as `node scripts/qa-isolation.mjs --stub`): the isolation suite with a stub model, described below. No API key or quota needed.
+- `npm run test:real` (`node scripts/qa-isolation.mjs`): resets, builds all nine profiles with the real model, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
+- The stub model runs the same isolation checks with a model that echoes everything it is given and deliberately cites other teammates' sources, so a leak or a missing provenance check cannot hide. No model quota needed.
+- `npm run test:order` (`--g1 --stub`): rebuilds Elena in both orders and concurrently, checking nobody's output cites a source they can't see.
 
 ### Shared fact cache (experimental, off by default)
 
-With per-teammate profiles the same email is read once per teammate. `PROFILE_PIPELINE=facts` switches to a prototype that reads each source once and shares the result without weakening isolation (`lib/facts.ts`):
-
-1. **Extract once per source.** `ensureFacts` → `extractOne` reads ONE email, transcript or note and caches its facts in `source_facts`, keyed by source version. Facts cite only that source's ids; sources under 400 characters are stored verbatim with no call. No access list is stored on a fact.
-2. **Filter first, then assemble.** `assemblyInput` asks `getVisibleContext` for the viewer's sources, keeps only their facts, and only then merges them into the build prompt. Every citation still passes the provenance check.
-3. **Audience cohorts.** `sourceAudiences` computes who can see each source with the same gate. Sources with the same exact audience form a cohort whose older facts can be merged once into a `cohort_digests` row keyed by that audience, read only by its members.
-4. **Updates without the model when nothing is new.** Facts that only repeat an existing claim just add their source; the model sees only the rest.
-5. **Deletion.** Editing or deleting a note removes its facts and every digest that used it.
-
-Status: the stubbed isolation suite passes on it (one source per extraction prompt, digests stay inside their audience, cold-cache builds in any order), but it has not yet been validated end to end with a real model. In this dataset it makes the first build *more* expensive in calls (about 47 extractions + 8 assemblies vs 8 builds); it pays off with many teammates per contact and with frequent rebuilds.
+`PROFILE_PIPELINE=facts` switches to a prototype that extracts each source once and shares the facts between everyone who can see that source, without weakening isolation. Optional reading: [docs/fact-cache.md](docs/fact-cache.md).
 
 **Source highlighting.** When a source opens, the sentences that best match the statement (shared key words and numbers) are highlighted and scrolled into view. It is deterministic and needs no model call.
 
 **Ordering.** Each claim carries `urgency` (`high` for a deadline within ~30 days, an ultimatum or an active blocker). Sections list urgent claims first, then newest first.
+
+---
+
+## Security and privacy
+
+- **Sign-in.** Locally (`npm run dev`) you sign in by picking a teammate. In production both `DEMO_PASSWORD` and `SESSION_SECRET` must be set: if either is missing, sign-in is refused and existing session cookies are rejected, so a misconfigured deploy never lets anyone in. Sessions are HMAC-signed, HTTP-only cookies; the `/api/debug/*` routes return 404 in production.
+- **Secrets.** `.env` and every `.env*` file except `.env.example` (placeholders only) are git-ignored, and no key has ever been committed.
+- **People's data.** The app builds profiles of real people from their emails. In production I would add a retention limit on raw emails and transcripts, a way to exclude or erase a contact on request (deleting their sources already removes them from every profile), and a deterministic filter for sensitive categories (health, family) on top of the prompt rule that already excludes them.
 
 ---
 
@@ -214,3 +228,7 @@ Status: the stubbed isolation suite passes on it (one source per extraction prom
 - **Free models.** Free providers are often overloaded (shared upstream rate limits), and free accounts are limited to about 50 requests a day. The app tolerates this with fallback models, retries, and "keep the last good profile". With the free models used here, full builds took 3.0k–14.4k input tokens (1–2 minutes) and incremental updates about 5.8k. Pin a paid model in `OPENROUTER_MODEL` for consistent latency.
 - **Code-enforced guardrails over prompt-only rules.** Real-model testing showed models sometimes ignore instructions, so the important rules are also enforced after the call: citation validation, downgrading "said by the contact" claims backed only by unverified speakers to *Unconfirmed*, and stripping ids or metadata copied into claim text. Sensitive personal data (health and similar) is excluded by the prompt. A deterministic filter would be the next step.
 - **Evaluation.** `scripts/qa-isolation.mjs` asserts on isolation and on each seed quirk (GCP → Azure, the ended interim role, rumour deletion, OOO noise, Epic vs Oracle). Next step: score claim quality against hand-written expected profiles.
+
+---
+
+Shared for review as part of a take-home assignment; no license is granted.
