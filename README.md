@@ -18,17 +18,17 @@ cp .env.example .env      # then paste an OpenRouter and/or Gemini key
 npm run dev               # http://localhost:3000
 ```
 
-No database setup is needed locally. With `DATABASE_URL` empty, the app starts an embedded Postgres (PGlite) in `./.data` and loads `data/seed.json` on first request. Delete `.data/` (or use **Reset** in the sidebar) to start over.
+No database setup is needed locally. With `DATABASE_URL` empty, the app starts an embedded Postgres (PGlite) in `./.data` and loads `data/seed.json` (the provided `contact-profile-seed-data.json`, unchanged) on first request. Delete `.data/` (or use **Reset** in the sidebar) to start over.
 
 ### Environment
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `OPENROUTER_API_KEY` | yes | Free key from https://openrouter.ai/keys |
+| `OPENROUTER_API_KEY` | one of the two keys | Free key from https://openrouter.ai/keys |
 | `OPENROUTER_BASE_URL` | no | Any OpenAI-compatible endpoint. Default `https://openrouter.ai/api/v1`. Point it at Ollama (`http://localhost:11434/v1`), Groq, etc. to swap providers. |
 | `OPENROUTER_MODEL` | no | Recommended `z-ai/glm-5.3:free`, with `nvidia/nemotron-3.5-super-vl:free` in `OPENROUTER_FALLBACK_MODELS`; on the seed data GLM-5.3 returned every section, label and calendar entry. Avoid `openrouter/free` as the primary: it can route to 1–2B models. |
 | `OPENROUTER_FALLBACK_MODELS` | no | Comma-separated models OpenRouter tries if the primary is overloaded. |
-| `GEMINI_API_KEY` | no | Google AI Studio key. When set, Gemini is the automatic backup when OpenRouter fails or runs out of quota. |
+| `GEMINI_API_KEY` | one of the two keys | Google AI Studio key. Either key alone is enough. When set, Gemini is the automatic backup when OpenRouter fails or runs out of quota. |
 | `LLM_PRIMARY` | no | `openrouter` (default) or `gemini`: which provider answers first. |
 | `GEMINI_MODEL` / `GEMINI_FALLBACK_MODELS` | no | Main Gemini model (default `gemini-3.8-flash`) and the ones tried when it is overloaded or out of quota. |
 | `GEMINI_REASONING` | no | Gemini thinking effort, `low` by default. |
@@ -56,6 +56,30 @@ Seed teammates: **Priya Nair** (Account Executive), **Dev Patel** (Solutions Arc
    Then open **History** to see each version's trigger, diff and token cost.
 5. **Correct the agent.** Hover a claim, click the pencil and type a correction. Your profile updates in 10–30 seconds; the changed claim is highlighted.
 6. **Log activity** pastes any email or a `Speaker: text` transcript. **Reset** (sidebar) restores the seed data.
+
+---
+
+## What the assignment asks for, and where it is
+
+| Requirement | In the UI | API |
+|---|---|---|
+| Load the seed dataset | Automatic on first request; **Reset** reloads it | `POST /api/reset` |
+| Replay `simulatedLiveEvents` | **Incoming activity**: sync one event or **Sync all** | `GET /api/live-events`, `POST /api/live-events` `{eventId}` or `{all:true}` |
+| Add an email or meeting transcript | **Log activity** on a contact | `POST /api/contacts/:id/activity-log` `{type:"email"\|"meeting", …}` |
+| Add a note or correction | **Notes** tab; pencil on any claim (correction) | `POST /api/contacts/:id/notes` `{kind:"NOTE"\|"FEEDBACK", text, targetClaimId?}` |
+| Edit or delete a note | **Notes** tab: edit and delete buttons on your own notes | `PATCH` / `DELETE /api/notes/:id` |
+| Overview / summary | "Before your call" card (headline + summary) | `GET /api/contacts/:id` |
+| Role, scope, key relationships | **Role and scope**, **People around them** | |
+| Goals and priorities | **Priorities** | |
+| Concerns, risks, pain points | **Concerns and risks** | |
+| Communication preferences, working style | **How to work with them** | |
+| Personal details (only when supported) | **Personal**; empty with a neutral message when nothing is there | |
+| Open questions or gaps | **Worth asking** | |
+| When it was last updated | "Updated …" in the contact header; **History** lists every version | `GET /api/contacts/:id` (profile), `GET /api/contacts/:id/activity` (versions) |
+| Traceable citations | Source chip under each claim opens the email, transcript lines or note | `GET /api/sources` |
+| Trigger or watch live updates | Update banner and highlighted changes; **Rebuild** / **Retry** in the ⋯ menu | `POST /api/contacts/:id/actions` `{action:"rebuild"\|"retry"}` |
+
+Every API call acts as the signed-in teammate (session cookie from `POST /api/auth`).
 
 ---
 
@@ -95,7 +119,7 @@ seed.json / live events / UI
 
 ### Profile shape
 
-Each section (`role`, `relationships`, `goals`, `concerns`, `communication`, `personal`, `changes`, `openQuestions`) is a list of claims:
+A profile has a `summary` (text + sources), dated `events` for the calendar (meetings, deadlines, absences, each with sources), and sections (`role`, `relationships`, `goals`, `concerns`, `communication`, `personal`, `changes`, `openQuestions`), each a list of claims:
 
 ```ts
 { id: "c12", text, sources: ["email_041", "transcript_006#7"], basis: "contact" | "colleague" | "teammate" | "correction",
@@ -110,9 +134,9 @@ Stable claim ids let patches target exact claims, let corrections attach to a cl
 
 | Situation | What happens | Model calls |
 |---|---|---|
-| First view of a contact | One call over that teammate's cleaned, de-duplicated history. Quoted chains, banners and footers are stripped at ingestion; automated mail is excluded. Measured on the seed data: 2.9k–14.6k input tokens, about 9k on average, 40–70 s on free models. | 1 per teammate |
+| First view of a contact | One call over that teammate's cleaned, de-duplicated history. Quoted chains, banners and footers are stripped at ingestion; automated mail is excluded. Measured on the live deployment: 3.0k–14.4k input tokens, 8.3k on average, 1–2 minutes on free models. | 1 per teammate |
 | No shared activity | Empty state, no prompt at all. | 0 |
-| New email / transcript / note | **Patch** call: that teammate's current profile + only the new evidence, plus the existing claims it might make outdated. History is never re-sent. Measured: about 5.8k input tokens. | 1 per teammate who can see it |
+| New email / transcript / note | **Patch** call: that teammate's current profile + only the new evidence, plus the existing claims it might make outdated. History is never re-sent. Measured: about 5.8k input tokens on average. | 1 per teammate who can see it |
 | Several events back to back | Debounced and coalesced per profile: all queued changes go into one patch. | 1 total |
 | Auto-reply, calendar, notification | Classified at ingestion, recorded as *filtered*. | 0 |
 | Note deleted | Rules: drop the citation; drop claims left with no sources. | 0 (a re-check only if a claim partly relied on it) |
@@ -125,11 +149,13 @@ A first build of all profiles is 8 calls (Maya has no activity with Jordan); the
 ## Accuracy and grounding
 
 - **Citations are enforced in code, not just asked for.** After every call, each cited id is checked against the evidence that exists for that contact. Unknown ids are dropped, and any claim (other than an open question) left without a valid source is discarded.
+- **Noisy threads.** Only emails linked to the contact are used; unrelated mailbox traffic (standups, other prospects, alerts, newsletters) never reaches the prompt. Each email is cleaned once at ingestion (quoted Gmail/Outlook history, `[EXTERNAL]`/`CAUTION` banners, legal footers, mobile signatures cut), and automated mail (auto-replies, calendar notifications, tool alerts) is stored as *filtered* and skipped. In threads where the contact is only CC'd or colleagues talk among themselves, each message is labelled by sender role, so other people's statements are not attributed to the contact.
 - **Who said it.** Senders are labelled relative to the contact (the contact / their colleague / our teammate), so "Rachel said they're a GCP shop" is not recorded as Marcus's view. Claims carry a `basis`, shown as *Said by Marcus*, *From their team*, *From our team* or *Team correction*.
 - **Unverified speakers.** Transcript labels such as `Marcus`, `Speaker 2` and `MHS-ConfRoom-3B` are tagged as *label matches the contact; unverified* or *unidentified speaker*. The prompt forbids attributing unidentified lines to the contact, and the source viewer shows the same caveat.
 - **Multi-mailbox copies.** One `rfcMessageId` is one email, stored once. Mailbox copies live in `email_mailboxes`, so three copies never count as three confirmations.
 - **Contradictions and time.** Precedence: team corrections > team notes > the contact's newest first-hand statements > older statements > what others said. A newer first-hand statement beats an older note (for example, the CISO email beats the interim-InfoSec note). Superseded facts leave the main sections and are kept in **What has changed** (GCP → Azure, June 2026).
 - **Speculation.** Rumours (for example "might be leaving") are never stated as fact. At most they appear as an unverified open question, and they disappear when the note is deleted.
+- **Deletions and edits.** A deleted note is removed from the database. Claims that cited only that note are dropped by rule, with no model call; claims that also had other sources are re-checked by a patch call. History redacts the deleted note's text, so it is never repeated anywhere. An edited note is treated as new evidence and re-read.
 - **No padding.** Empty sections stay empty with a neutral message. One-off events (a conference, an OOO) are not turned into traits.
 
 ## Reliability
@@ -141,7 +167,7 @@ A first build of all profiles is 8 calls (Maya has no activity with Jordan); the
 
 ## One profile per teammate (isolation)
 
-Every teammate gets their own profile of each contact, generated only from what they can see. Nine profiles in the demo (3 teammates x 3 contacts).
+The stretch goal asks how a *shared* profile can show citations without leaking restricted sources. I implemented it first as one shared profile with restricted claims masked, and replaced it: a masked claim still leaks (even "a private source says the budget needs sign-off" tells the reader the budget needs sign-off), and a model that has read every mailbox can blend private facts into public sentences in ways no citation filter can catch. The robust answer is to never give the model anything the reader can't see. So every teammate gets their own profile of each contact, generated only from what they can see: nine profiles in the demo (3 teammates x 3 contacts). Citations are still shown, and every one of them opens, because it can only point to a source its reader has access to.
 
 - **Visibility rules** live in one module, `lib/visibility.ts`:
   - Email: the teammate has a mailbox copy of that message (`email_mailboxes`) and it is linked to the contact. Checked per message, never per thread.
@@ -185,6 +211,6 @@ Status: the stubbed isolation suite passes on it (one source per extraction prom
 - **Full-history first build.** Fine at up to ~15k tokens. For contacts with years of history the first build should not be one prompt: the experimental shared fact cache above (per-source extraction, audience digests) is the start of that design.
 - **Worker model.** `after()` + polling is enough for a demo on Vercel. In production I'd use a durable queue (Vercel Queues, SQS or Postgres `SKIP LOCKED`) with per-contact concurrency 1 and dead-lettering.
 - **Noise classifier.** It is rule-based on purpose (free, predictable). A tiny model could catch edge cases (for example vendor marketing from a human sender).
-- **Free models.** Free providers are often overloaded (shared upstream rate limits), and free accounts are limited to about 50 requests a day. The app tolerates this with fallback models, retries, and "keep the last good profile". With the free models used here, measured costs on the seed data were: full builds of 3.4k–14.6k input tokens (40–70 s), and incremental updates of 2.7k–3.7k input tokens each. Pin a paid model in `OPENROUTER_MODEL` for consistent latency.
+- **Free models.** Free providers are often overloaded (shared upstream rate limits), and free accounts are limited to about 50 requests a day. The app tolerates this with fallback models, retries, and "keep the last good profile". With the free models used here, full builds took 3.0k–14.4k input tokens (1–2 minutes) and incremental updates about 5.8k. Pin a paid model in `OPENROUTER_MODEL` for consistent latency.
 - **Code-enforced guardrails over prompt-only rules.** Real-model testing showed models sometimes ignore instructions, so the important rules are also enforced after the call: citation validation, downgrading "said by the contact" claims backed only by unverified speakers to *Unconfirmed*, and stripping ids or metadata copied into claim text. Sensitive personal data (health and similar) is excluded by the prompt. A deterministic filter would be the next step.
 - **Evaluation.** `scripts/qa-isolation.mjs` asserts on isolation and on each seed quirk (GCP → Azure, the ended interim role, rumour deletion, OOO noise, Epic vs Oracle). Next step: score claim quality against hand-written expected profiles.

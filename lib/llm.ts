@@ -1,6 +1,6 @@
 /**
- * Minimal OpenAI-compatible chat adapter: Gemini (Google AI Studio) when
- * GEMINI_API_KEY is set, with OpenRouter as the automatic backup.
+ * Minimal OpenAI-compatible chat adapter: OpenRouter first, Gemini (Google AI
+ * Studio) as the automatic backup. LLM_PRIMARY=gemini swaps the order.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
