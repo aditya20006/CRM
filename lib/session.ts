@@ -6,6 +6,19 @@
 export const SESSION_COOKIE = "session";
 const MAX_AGE_S = 60 * 60 * 24 * 14;
 
+const isProd = () => process.env.NODE_ENV === "production";
+
+/**
+ * In production both DEMO_PASSWORD and SESSION_SECRET must be set: without them nobody can
+ * sign in and existing cookies are rejected, instead of the app quietly letting anyone in.
+ * `npm run dev` keeps the password-free sign-in.
+ */
+export function authConfigError(): string | null {
+  if (!isProd()) return null;
+  const missing = ["DEMO_PASSWORD", "SESSION_SECRET"].filter((n) => !process.env[n]);
+  return missing.length ? `Sign-in is disabled: set ${missing.join(" and ")} on the server.` : null;
+}
+
 function secret() {
   return process.env.SESSION_SECRET || `${process.env.DEMO_PASSWORD ?? ""}:${process.env.OPENROUTER_API_KEY ?? "local-dev"}`;
 }
@@ -40,7 +53,7 @@ export async function createSession(userId: string) {
 }
 
 export async function readSession(value: string | undefined | null): Promise<string | null> {
-  if (!value) return null;
+  if (!value || authConfigError()) return null;
   const parts = value.split(".");
   if (parts.length !== 3) return null;
   const [userId, expires, sig] = parts;
@@ -49,4 +62,4 @@ export async function readSession(value: string | undefined | null): Promise<str
 }
 
 /** Login needs a password only when DEMO_PASSWORD is set (always set it when deployed). */
-export const passwordRequired = () => Boolean(process.env.DEMO_PASSWORD);
+export const passwordRequired = () => isProd() || Boolean(process.env.DEMO_PASSWORD);

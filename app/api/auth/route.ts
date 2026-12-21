@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { q, q1 } from "@/lib/db";
 import { fail, json } from "@/lib/api";
-import { createSession, passwordRequired, readSession, safeEqual, SESSION_COOKIE } from "@/lib/session";
+import { authConfigError, createSession, passwordRequired, readSession, safeEqual, SESSION_COOKIE } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +20,8 @@ export async function GET() {
 /** Sign in as a teammate. */
 export async function POST(req: Request) {
   try {
+    const misconfigured = authConfigError();
+    if (misconfigured) return json({ error: misconfigured }, 503);
     const body = (await req.json().catch(() => ({}))) as { userId?: string; password?: string };
     const user = body.userId ? await q1(`SELECT id FROM users WHERE id = $1`, [body.userId]) : null;
     if (!user) return json({ error: "Choose who you are." }, 400);
