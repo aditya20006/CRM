@@ -459,6 +459,8 @@ async function stubTest(sessions) {
   await stub(true);
   // A low threshold so the small dataset gets digests too and the cohort rules are exercised.
   await call("/api/debug/facts", { method: "POST", body: JSON.stringify({ digestMin: 8, resetReads: true }) });
+  const facts = (await call("/api/debug/facts")).pipeline === "facts";
+  console.log(`Server pipeline: ${facts ? "facts (shared fact cache)" : "direct"}`);
   try {
     console.log("Stub: reset and build 9 profiles...");
     await call("/api/reset", { method: "POST" });
@@ -468,9 +470,11 @@ async function stubTest(sessions) {
     all.delete("maya->jordan");
     const caps0 = (await call("/api/debug/llm-stub")).captures;
     checkCaptures("stub:baseline", caps0, (v, c) => base[v][c], all);
-    const n0 = await checkShared("stub:baseline", caps0, new Set(), call);
-    console.log(`  ${n0.extract} extraction calls, ${n0.digest} digest calls, ${n0.reads} digest reads`);
-    check("stub:baseline", "cohort", "digests were built and read", n0.digest > 0 && n0.reads > 0, `${n0.digest} digests, ${n0.reads} reads`);
+    if (facts) {
+      const n0 = await checkShared("stub:baseline", caps0, new Set(), call);
+      console.log(`  ${n0.extract} extraction calls, ${n0.digest} digest calls, ${n0.reads} digest reads`);
+      check("stub:baseline", "cohort", "digests were built and read", n0.digest > 0 && n0.reads > 0, `${n0.digest} digests, ${n0.reads} reads`);
+    }
     // The stub echoes every fact it is given, so the leak strings test exactly what reached each prompt.
     await runPhase("stub-baseline", sessions, { content: false });
     await stub(true); // clears the captures
@@ -488,9 +492,9 @@ async function stubTest(sessions) {
     };
     const caps1 = (await call("/api/debug/llm-stub")).captures;
     checkCaptures("stub:live", caps1, either, LIVE_TOUCHES, false);
-    await checkShared("stub:live", caps1, new Set(seed.simulatedLiveEvents.map((e) => e.eventId)), call);
+    if (facts) await checkShared("stub:live", caps1, new Set(seed.simulatedLiveEvents.map((e) => e.eventId)), call);
     await runPhase("stub-live", sessions, { content: false });
-    await poisonTest(sessions);
+    if (facts) await poisonTest(sessions);
   } finally {
     await stub(false);
     await call("/api/debug/facts", { method: "POST", body: JSON.stringify({ digestMin: null }) });

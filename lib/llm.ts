@@ -136,7 +136,7 @@ interface Provider {
 
 function providers(purpose: LlmPurpose = "assemble"): Provider[] {
   const list: Provider[] = [];
-  // Extraction reads one source at a time: a cheaper model, and no reasoning budget.
+  // Extraction reads one source at a time: a cheaper model and a small reasoning budget.
   const extract = purpose === "extract";
   const geminiKey = process.env.GEMINI_API_KEY;
   if (geminiKey) {
@@ -166,7 +166,8 @@ function providers(purpose: LlmPurpose = "assemble"): Provider[] {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const budget = extract ? 0 : reasoningBudget();
+    // Some models (GLM-5.3) refuse requests with reasoning off, so extraction keeps a small budget.
+    const budget = extract ? Number(process.env.OPENROUTER_EXTRACT_REASONING_TOKENS ?? 300) || 300 : reasoningBudget();
     list.push({
       id: "openrouter",
       kind: "openrouter",

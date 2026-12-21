@@ -24,8 +24,11 @@ import {
 } from "./types";
 
 const LOCK_SECONDS = 240;
-/** "facts" (default): profiles are assembled from cached per-source facts. "direct": the older one-prompt build. */
-const PIPELINE = () => (process.env.PROFILE_PIPELINE === "direct" ? "direct" : "facts");
+/**
+ * "direct" (default): one prompt per profile over the teammate's visible sources (the deployed path).
+ * "facts": profiles assembled from cached per-source facts and cohort digests (lib/facts.ts).
+ */
+export const PIPELINE = () => (process.env.PROFILE_PIPELINE === "facts" ? "facts" : "direct");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const today = () => new Date().toISOString().slice(0, 10);
 

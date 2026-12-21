@@ -2,6 +2,7 @@ import { fail, json } from "@/lib/api";
 import { q } from "@/lib/db";
 import { digestReadsForTests, setDigestMinForTests } from "@/lib/facts";
 import { llmUsage } from "@/lib/llm";
+import { PIPELINE } from "@/lib/agent";
 
 export const dynamic = "force-dynamic";
 
@@ -17,6 +18,7 @@ export async function GET(req: Request) {
     facts: Number((await q(`SELECT count(*)::int AS n FROM source_facts ${where}`, args))[0].n),
     reads: digestReadsForTests(),
     usage: llmUsage(),
+    pipeline: PIPELINE(),
   });
 }
 
