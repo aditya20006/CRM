@@ -303,7 +303,7 @@ export function NotesTab({
         </div>
       </div>
       <p className="mt-2 px-1 text-[13px] text-subtle">
-        Notes are private to you, but the profile everyone sees is updated from them.
+        Notes are private to you. They update only your own profile of this contact.
       </p>
 
       <div className="mt-6">

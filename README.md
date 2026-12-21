@@ -1,8 +1,9 @@
 # Contact Profile Agent
 
-A CRM side panel that turns a contact's emails, meeting transcripts and teammate notes into a structured, cited profile a salesperson can read in two minutes before a call, and keeps it current as new activity arrives.
+A CRM side panel that turns a contact's emails, meeting transcripts and teammate notes into a structured, cited profile a salesperson can read in two minutes before a call, and keeps it current as new activity arrives. Every teammate gets their own profile, built only from what they are allowed to see.
 
-- **Stack:** Next.js 16 (App Router, TypeScript, Tailwind v4), Postgres (Neon in production, embedded PGlite locally), OpenRouter for the model.
+- **Live demo:** https://contact-profile-agent.vercel.app (sign-in password shared separately).
+- **Stack:** Next.js 16 (App Router, TypeScript, Tailwind v4), Postgres (Neon in production, embedded PGlite locally), OpenRouter for the model (GLM-5.3, with Nemotron and Gemma as fallbacks) and Google Gemini as the automatic backup.
 - **Deploying:** see [DEPLOY.md](DEPLOY.md) for step-by-step instructions (GitHub → Vercel → Neon → OpenRouter).
 
 ---
@@ -13,7 +14,7 @@ Requirements: Node.js 20+.
 
 ```bash
 npm install
-cp .env.example .env      # then paste your OpenRouter key into OPENROUTER_API_KEY
+cp .env.example .env      # then paste an OpenRouter and/or Gemini key
 npm run dev               # http://localhost:3000
 ```
 
@@ -40,17 +41,21 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
 
 ## Demo script (about 5 minutes)
 
-1. **Open Marcus Vance.** The first visit builds the profile from the full history in one model call (~12k input tokens). The Activity panel shows how many emails, transcript lines and notes were read, and how many automated emails were filtered.
-2. **Trace a claim.** Click any source chip (the small mail, mic or note tag under a claim). The right panel shows the cleaned email, the transcript lines around the quote (with a note on whether the speaker label is verified), or the note.
-3. **Correct the agent.** Hover a claim, click the pencil, and type a correction (for example: *"He handed InfoSec back to the new CISO, this is outdated"*). The profile updates in place, usually in 10–30 seconds on free models. The changed claim is marked, and the Activity panel shows a before/after diff with the token cost. Corrections outrank emails and transcripts.
-4. **Replay live CRM activity.** Open **Incoming activity** in the sidebar and sync items one by one, or **Sync all**:
-   - *Dev deleted a note* (the rumour that Elena might leave): handled by rules with no model call. Claims that relied only on that note disappear.
-   - *Email from Marcus* and *Priya edited a note*, two minutes apart: coalesced into one model call and one new version.
-   - *Automatic reply from Elena*: filtered without a model call, with no profile churn.
-   - *Maya added a correction* (Epic, not Oracle): applied over older evidence.
-   - *Meeting recorded* with Jordan: adds the Austin move and timezone change, the $120K Q1 budget and the no-third-party-JS constraint.
-5. **Switch teammate.** Sign out (bottom left) and sign in as Dev or Maya. Each teammate gets their own profile built only from the emails in their mailbox, meetings they attended and their own notes. Maya has no shared activity with Jordan, so her Jordan profile is empty.
-6. **Log activity** to paste any email or a `Speaker: text` transcript. **Reset** restores the seed data.
+Seed teammates: **Priya Nair** (Account Executive), **Dev Patel** (Solutions Architect), **Maya Lin** (Customer Engineering). Contacts: **Marcus Vance** (Northstar Logistics), **Elena Rostova** (Meridian Health), **Jordan Ellis** (Foundry Retail).
+
+1. **Sign in as Priya and open Marcus Vance.** The top card is the call brief: a one-line headline, last contact, the next meeting, what the profile was built from, and anything time-sensitive. Below it, sections grouped by what matters (Priorities, Concerns and risks, How to work with Marcus, What has changed, Role, People around Marcus, Worth asking).
+2. **Trace a claim.** Click a source chip under any claim (mail, mic or note icon). The drawer shows the cleaned email, the transcript lines around the quote (with a warning when the speaker label is unverified), or the note, with the matching sentences highlighted.
+3. **Show isolation.** Sign out and sign in as **Maya**: her Marcus profile is built only from her own mailbox, meetings and notes, so Priya-only facts (Dan Kowalski, the $50K sign-off) are absent. Her Jordan page says "No shared activity yet": no model call, no History.
+4. **Replay live CRM activity.** Open **Incoming activity** and **Sync all** (or one by one). Each event reaches only the teammates who can see it:
+   - *Email from Jordan* (pre-BFCM freeze): Priya's and Dev's Jordan profiles.
+   - *Dev deleted a note* (the rumour that Elena might leave): Dev's Elena profile only. Rules drop what relied on it, without a model call; History never repeats what the note said.
+   - *Email from Marcus* (a permanent CISO started) and *Priya edited a note* two minutes later: all three Marcus profiles update; Priya's burst is coalesced into one model call. "Interim InfoSec lead" moves to **What has changed**.
+   - *Automatic reply from Elena*: only Maya received it; filtered with no model call.
+   - *Maya added a correction* (Epic, not Oracle Health): Maya's Elena profile; corrections outrank older evidence.
+   - *Meeting recorded* with Jordan (Priya and Dev attended): the Austin move, the $120K Q1 budget and the no-third-party-JS rule.
+   Then open **History** to see each version's trigger, diff and token cost.
+5. **Correct the agent.** Hover a claim, click the pencil and type a correction. Your profile updates in 10–30 seconds; the changed claim is highlighted.
+6. **Log activity** pastes any email or a `Speaker: text` transcript. **Reset** (sidebar) restores the seed data.
 
 ---
 
@@ -60,31 +65,33 @@ No database setup is needed locally. With `DATABASE_URL` empty, the app starts a
 seed.json / live events / UI
         │
         ▼
- ┌──────────────┐   clean + classify once   ┌─────────────────────────┐
- │ Ingestion    │ ────────────────────────► │ Postgres                │
- │ (mutations)  │   emails.clean_text,      │ emails, mailboxes,      │
- └──────┬───────┘   emails.noise            │ transcripts, insights   │
-        │ enqueue                           │ changes (queue)         │
-        ▼                                   │ profiles (current JSON) │
- ┌──────────────┐  after() / next poll      │ profile_versions (log)  │
- │ changes      │ ─────────────┐            └─────────────────────────┘
- └──────────────┘              ▼
-                    ┌─────────────────────┐
-                    │ Agent worker        │  per-contact lease lock
-                    │ 1. rules (deletes,  │  debounce + coalesce burst
-                    │    noise) – no LLM  │
-                    │ 2. patch: profile + │  one small LLM call
-                    │    new evidence only│
-                    │ 3. validate + save  │  new version or keep old
-                    └─────────────────────┘
+ ┌──────────────┐  clean + classify once   ┌──────────────────────────────┐
+ │ Ingestion    │ ───────────────────────► │ Postgres                     │
+ │ (mutations)  │  emails.clean_text/noise │ emails, email_mailboxes,     │
+ └──────┬───────┘                          │ meetings, transcripts, notes │
+        │ fan-out: only teammates          │ viewer_changes  (queue)      │
+        │ who can see the item             │ viewer_profiles (per pair)   │
+        ▼                                  │ viewer_profile_versions (log)│
+ ┌──────────────────┐ after() / next poll  └──────────────────────────────┘
+ │ viewer_changes   │ ───────────┐
+ └──────────────────┘            ▼
+          ┌───────────────────────────────────────────┐
+          │ Agent worker, one (contact, teammate) pair │  lease lock per pair
+          │ 0. visibility gate: getVisibleContext      │  debounce + coalesce
+          │ 1. rules (deletes, noise): no model        │
+          │ 2. build or patch from visible evidence    │  one model call
+          │ 3. provenance check + save new version     │  or keep the old one
+          └───────────────────────────────────────────┘
 ```
 
+- `lib/visibility.ts`: the single visibility gate (mailbox copies, meeting attendance, note authorship) and fan-out.
 - `lib/clean.ts`: deterministic email cleaning (cuts Gmail/Outlook quoted history, `CAUTION`/`[EXTERNAL]` banners, legal footers, mobile signatures) and noise classification (auto-replies, calendar notifications, GitHub/Docs/DocuSign/service-desk/billing/newsletter senders).
-- `lib/evidence.ts`: renders a contact's evidence as compact, citation-tagged text. Every line carries an id (`email_041`, `transcript_006#7`, `insight_003`) and a role label (*THE CONTACT*, *Northstar colleague*, *our teammate*, *unidentified speaker*).
+- `lib/evidence.ts`: renders the visible evidence as compact, citation-tagged text. Every line carries an id (`email_041`, `transcript_006#7`, `insight_003`) and a role label (*THE CONTACT*, *Northstar colleague*, *our teammate*, *unidentified speaker*).
 - `lib/prompts.ts`: grounding, attribution and precedence rules shared by the full-build and patch prompts.
-- `lib/agent.ts`: the worker (locking, queue, full build, incremental patch, validation, versioning).
-- `lib/llm.ts`: provider adapter (OpenAI-compatible `fetch`), with timeouts, retries, JSON extraction and one repair turn.
-- `app/api/*`: REST endpoints used by the UI. `components/*`: the UI.
+- `lib/agent.ts`: the worker (locking, queue, full build, incremental patch, provenance validation, versioning).
+- `lib/llm.ts`: provider adapter (OpenAI-compatible `fetch`) with the OpenRouter → Gemini fallback chain, timeouts, retries, JSON extraction and one repair turn.
+- `lib/queries.ts`: what the UI reads, always one teammate's own data. `app/api/*`: REST endpoints. `components/*`: the UI.
+- `lib/facts.ts`: the optional shared fact cache (see below; off by default).
 
 ### Profile shape
 
@@ -101,16 +108,17 @@ Stable claim ids let patches target exact claims, let corrections attach to a cl
 
 ## Keeping token cost low
 
-| Situation | What happens | Model tokens |
+| Situation | What happens | Model calls |
 |---|---|---|
-| First view of a contact | One call over cleaned, de-duplicated history. Quoted chains, banners and footers are stripped at ingestion; automated mail is excluded. Marcus: 66 emails + 53 transcript lines + 5 notes ≈ 12k input tokens. | 1 call |
-| New email / transcript / note | **Patch** call: current profile (compact, ~1–2k tokens) + only the new evidence. History is never re-sent. | 1 small call |
-| Several events back to back | Debounced and coalesced per contact: all queued changes go into one patch. | 1 call total |
+| First view of a contact | One call over that teammate's cleaned, de-duplicated history. Quoted chains, banners and footers are stripped at ingestion; automated mail is excluded. Measured on the seed data: 2.9k–14.6k input tokens, about 9k on average, 40–70 s on free models. | 1 per teammate |
+| No shared activity | Empty state, no prompt at all. | 0 |
+| New email / transcript / note | **Patch** call: that teammate's current profile + only the new evidence, plus the existing claims it might make outdated. History is never re-sent. Measured: about 5.8k input tokens. | 1 per teammate who can see it |
+| Several events back to back | Debounced and coalesced per profile: all queued changes go into one patch. | 1 total |
 | Auto-reply, calendar, notification | Classified at ingestion, recorded as *filtered*. | 0 |
-| Note deleted | Rules: drop the citation; drop claims left with no sources. | 0 |
-| Patch finds nothing worth changing | Changes marked *reviewed*, no new version. | 1 small call |
+| Note deleted | Rules: drop the citation; drop claims left with no sources. | 0 (a re-check only if a claim partly relied on it) |
+| Nothing visible changed | The profile's cache key (hash of its visible sources) is unchanged, so nothing runs. | 0 |
 
-Every call's tokens, model and duration are stored on the version and shown in the Activity panel, so cost is visible per contact. A full **Rebuild** is available from the ⋯ menu if a profile ever drifts.
+A first build of all profiles is 8 calls (Maya has no activity with Jordan); the 7 live events cost about 6–7. Every call's tokens, model and duration are stored on the version and shown in **History**. A full **Rebuild** is in the ⋯ menu.
 
 ---
 
@@ -147,20 +155,23 @@ Every teammate gets their own profile of each contact, generated only from what 
 - **Empty state.** With no shared activity (Maya and Jordan) the profile is "No shared activity yet", with no model call and no History.
 - **Cache.** Each profile stores a hash of its visible source ids and versions; it is regenerated only when that hash changes.
 
-**Tests:** `node scripts/qa-isolation.mjs` (local dev server) resets, builds all nine profiles, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
+**Tests** (`scripts/qa-isolation.mjs`, against a local dev server):
 
-### Shared fact cache (cost without weaker isolation)
+- `node scripts/qa-isolation.mjs`: resets, builds all nine profiles with the real model, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
+- `--stub`: the same isolation checks with a stub model that echoes everything it is given and deliberately cites other teammates' sources, so a leak or a missing provenance check cannot hide. No model quota needed.
+- `--g1 --stub`: rebuilds Elena in both orders and concurrently, checking nobody's output cites a source they can't see.
 
-Per-teammate profiles would otherwise re-read the same email once per teammate. Instead (`lib/facts.ts`, default; `PROFILE_PIPELINE=direct` restores the one-prompt build):
+### Shared fact cache (experimental, off by default)
 
-1. **Extract once per source.** `ensureFacts` → `extractOne` reads ONE email, transcript or note (`renderEvidence` with a single id) and caches its facts in `source_facts`, keyed by source version. Facts cite only that source's own ids. Sources of up to 400 characters are stored verbatim as one fact, with no call. No access list is stored on a fact.
-2. **Filter first, then assemble.** `assemblyInput` asks `getVisibleContext` for the viewer's sources, keeps only their facts, and only then merges them into the build prompt (`assemblePrompt`). Every citation still passes `enforceProvenance`.
-3. **Audience cohorts.** `sourceAudiences` (`lib/visibility.ts`) computes who can see each source with the same gate. Sources with the same exact audience form a cohort; once a cohort's older facts pass `DIGEST_MIN_FACTS` (60) they are merged once into a `cohort_digests` row keyed by that audience. A digest is read only by a member of its audience, only while every covered source is still in that cohort unchanged; the newest 6 sources and the viewer's own notes always go in raw.
-4. **Updates without the model when nothing is new.** A new source's facts that only repeat an existing claim or event just add their source (`nearDuplicate` in `lib/agent.ts`: same point, no new number or date, no "no longer / moved / ended…" word). The model sees only the remaining facts, and the profile in compact form (full text only for the claims it must re-check).
-5. **Cheaper extraction.** Extraction runs with no reasoning budget and can use its own model (`OPENROUTER_EXTRACT_MODEL`, `GEMINI_EXTRACT_MODEL`).
-6. **Deletion.** Editing or deleting a note calls `forgetSource`: its facts and every digest that covered it are removed; profiles that cited it are re-checked as before, and History stays redacted.
+With per-teammate profiles the same email is read once per teammate. `PROFILE_PIPELINE=facts` switches to a prototype that reads each source once and shares the result without weakening isolation (`lib/facts.ts`):
 
-Tests: `node scripts/qa-isolation.mjs --stub` also checks that each extraction prompt holds exactly one source, that each digest covers only its audience's sources and is read only by its members, and builds Elena from a cold cache in both orders and concurrently ("cache poisoning"). `node scripts/cost-report.mjs before.costs.json after.costs.json` prints the before/after table from two real runs.
+1. **Extract once per source.** `ensureFacts` → `extractOne` reads ONE email, transcript or note and caches its facts in `source_facts`, keyed by source version. Facts cite only that source's ids; sources under 400 characters are stored verbatim with no call. No access list is stored on a fact.
+2. **Filter first, then assemble.** `assemblyInput` asks `getVisibleContext` for the viewer's sources, keeps only their facts, and only then merges them into the build prompt. Every citation still passes the provenance check.
+3. **Audience cohorts.** `sourceAudiences` computes who can see each source with the same gate. Sources with the same exact audience form a cohort whose older facts can be merged once into a `cohort_digests` row keyed by that audience, read only by its members.
+4. **Updates without the model when nothing is new.** Facts that only repeat an existing claim just add their source; the model sees only the rest.
+5. **Deletion.** Editing or deleting a note removes its facts and every digest that used it.
+
+Status: the stubbed isolation suite passes on it (one source per extraction prompt, digests stay inside their audience, cold-cache builds in any order), but it has not yet been validated end to end with a real model. In this dataset it makes the first build *more* expensive in calls (about 47 extractions + 8 assemblies vs 8 builds); it pays off with many teammates per contact and with frequent rebuilds.
 
 **Source highlighting.** When a source opens, the sentences that best match the statement (shared key words and numbers) are highlighted and scrolled into view. It is deterministic and needs no model call.
 
@@ -171,9 +182,9 @@ Tests: `node scripts/qa-isolation.mjs --stub` also checks that each extraction p
 ## Trade-offs and what I'd change at scale
 
 - **Patch vs. periodic rebuild.** Patches are cheap but can drift over hundreds of updates. I'd add a scheduled low-priority rebuild (for example weekly, or after N patches) and compare it against the patched version as an automatic quality check.
-- **Full-history first build.** This is fine at ~12k tokens. For contacts with years of history I'd switch the first build to map-reduce over threads (per-thread extraction cached by `rfcMessageId`, then a merge step), so no single prompt grows unbounded.
+- **Full-history first build.** Fine at up to ~15k tokens. For contacts with years of history the first build should not be one prompt: the experimental shared fact cache above (per-source extraction, audience digests) is the start of that design.
 - **Worker model.** `after()` + polling is enough for a demo on Vercel. In production I'd use a durable queue (Vercel Queues, SQS or Postgres `SKIP LOCKED`) with per-contact concurrency 1 and dead-lettering.
 - **Noise classifier.** It is rule-based on purpose (free, predictable). A tiny model could catch edge cases (for example vendor marketing from a human sender).
-- **Free models.** Free providers are often overloaded (shared upstream rate limits), and free accounts are limited to about 50 requests a day. The app tolerates this with fallback models, retries, and "keep the last good profile". With the default Nemotron model, measured costs on the seed data were: full builds of 3.4k–14.6k input tokens (40–70 s), and incremental updates of 2.7k–3.7k input tokens each. Pin a paid model in `OPENROUTER_MODEL` for consistent latency.
+- **Free models.** Free providers are often overloaded (shared upstream rate limits), and free accounts are limited to about 50 requests a day. The app tolerates this with fallback models, retries, and "keep the last good profile". With the free models used here, measured costs on the seed data were: full builds of 3.4k–14.6k input tokens (40–70 s), and incremental updates of 2.7k–3.7k input tokens each. Pin a paid model in `OPENROUTER_MODEL` for consistent latency.
 - **Code-enforced guardrails over prompt-only rules.** Real-model testing showed models sometimes ignore instructions, so the important rules are also enforced after the call: citation validation, downgrading "said by the contact" claims backed only by unverified speakers to *Unconfirmed*, and stripping ids or metadata copied into claim text. Sensitive personal data (health and similar) is excluded by the prompt. A deterministic filter would be the next step.
-- **Evaluation.** Next step: a fixture-based eval for each seed quirk (GCP → Azure, rumour deletion, OOO noise, unverified speakers), asserting on claims and citations.
+- **Evaluation.** `scripts/qa-isolation.mjs` asserts on isolation and on each seed quirk (GCP → Azure, the ended interim role, rumour deletion, OOO noise, Epic vs Oracle). Next step: score claim quality against hand-written expected profiles.
