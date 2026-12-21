@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { q, q1, type Row } from "./db";
 import { PRIVATE_REASON, awayTitle, cleanText } from "./text";
 import { buildEvidence, getContact, unverifiedContactLines, validRefs, type Contact } from "./evidence";
-import { getVisibleContext } from "./visibility";
+import { getVisibleContext, TEAM } from "./visibility";
+import { stripVerbatim, TEAM_RULES } from "./shared";
 import { completeJson, llmConfigured, llmContext } from "./llm";
 import { keywords } from "./highlight";
 import { assemblePrompt, fullBuildPrompt, patchPrompt } from "./prompts";
@@ -82,12 +83,25 @@ export async function enqueueChange(
   label: string,
   payload: Record<string, unknown> = {},
 ) {
-  for (const t of targets)
+  // Everything that reaches anyone also reaches the shared team profile of that contact.
+  const all = [...targets];
+  for (const contactId of new Set(targets.map((t) => t.contactId)))
+    if (TEAM_LABEL[kind] && !all.some((t) => t.contactId === contactId && t.viewerId === TEAM)) all.push({ contactId, viewerId: TEAM });
+  for (const t of all)
     await q(
       `INSERT INTO viewer_changes (contact_id, viewer_id, kind, ref_id, label, payload) VALUES ($1, $2, $3, $4, $5, $6)`,
-      [t.contactId, t.viewerId, kind, refId, label, JSON.stringify(payload)],
+      // The team profile's queue never carries a subject or a sender: only what kind of thing arrived.
+      [t.contactId, t.viewerId, kind, refId, t.viewerId === TEAM ? TEAM_LABEL[kind] ?? "New activity" : label, JSON.stringify(payload)],
     );
 }
+
+const TEAM_LABEL: Record<string, string> = {
+  email_added: "New email",
+  transcript_added: "New meeting transcript",
+  note_added: "A teammate added a note",
+  note_updated: "A teammate edited a note",
+  note_deleted: "A teammate deleted a note",
+};
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -306,6 +320,8 @@ async function saveVersion(args: {
   const { contactId, viewerId } = args.pair;
   // Re-validate against what this viewer can see right now, after generation.
   enforceProvenance(args.profile, await validRefs(contactId, viewerId));
+  // The shared team profile may state facts from anyone's sources, never their wording.
+  if (viewerId === TEAM) await stripVerbatim(contactId, args.profile, args.diff, (s) => (args.summary = s(args.summary)));
   const updated = await q1(
     `UPDATE viewer_profiles SET data = $3, version = $4, source_hash = $5, updated_at = now(), last_error = NULL, last_error_at = NULL
      WHERE contact_id = $1 AND viewer_id = $2 AND lock_token = $6 RETURNING version`,
@@ -371,17 +387,18 @@ async function fullBuild(contact: Contact, pair: Pair, token: string, currentVer
     digests = input.digests;
     prompt = assemblePrompt(contact, today(), input.text);
     const v = input.visible;
-    built = `Built from your ${v.emailIds.length} emails, ${v.transcriptIds.length} meetings and ${v.insightIds.length} notes (${input.facts} facts${digests.length ? `, ${digests.length} digest${digests.length > 1 ? "s" : ""}` : ""}).`;
+    built = `Built from ${pair.viewerId === TEAM ? "the team's" : "your"} ${v.emailIds.length} emails, ${v.transcriptIds.length} meetings and ${v.insightIds.length} notes (${input.facts} facts${digests.length ? `, ${digests.length} digest${digests.length > 1 ? "s" : ""}` : ""}).`;
   } else {
     const pack = await buildEvidence(contact, pair.viewerId);
     evidence = pack;
     prompt = fullBuildPrompt(contact, today(), pack.text);
     const { emails, transcriptLines, notes, skippedEmails } = pack.counts;
-    built = `Built from your ${emails} emails, ${transcriptLines} transcript lines and ${notes} notes${
+    built = `Built from ${pair.viewerId === TEAM ? "the team's" : "your"} ${emails} emails, ${transcriptLines} transcript lines and ${notes} notes${
       skippedEmails ? ` (${skippedEmails} automated emails filtered out)` : ""
     }.`;
   }
-  const { system, user } = prompt;
+  const { user } = prompt;
+  const system = pair.viewerId === TEAM ? prompt.system + TEAM_RULES : prompt.system;
   await extendLock(pair, token);
   const result = await llmContext.run({ ...pair, purpose: "assemble", digests }, () =>
     completeJson(system, user, (v) => LlmFullSchema.parse(liftEvents(v)), { maxTokens: 10000, purpose: "assemble" }),
@@ -597,7 +614,9 @@ async function incrementalUpdate(contact: Contact, pair: Pair, token: string, ro
     if (evidence.refs.size || recheck.length) {
       const toCheck = llmChanges.length ? claimsToCheck(profile, contact, evidence.text) : [];
       const focus = PIPELINE() === "facts" ? new Set(toCheck.map((c) => c.id)) : undefined;
-      const { system, user } = patchPrompt(contact, today(), renderProfileForPatch(profile, focus), evidenceText, notes, toCheck.map((c) => c.line));
+      const pp = patchPrompt(contact, today(), renderProfileForPatch(profile, focus), evidenceText, notes, toCheck.map((c) => c.line));
+      const { user } = pp;
+      const system = pair.viewerId === TEAM ? pp.system + TEAM_RULES : pp.system;
       await extendLock(pair, token);
       const result = await llmContext.run({ ...pair, purpose: "patch" }, () =>
         completeJson(system, user, (v) => LlmPatchSchema.parse(v), { maxTokens: 6000, purpose: "patch" }),

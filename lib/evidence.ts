@@ -1,7 +1,7 @@
 import { q, q1, type Row } from "./db";
 import { NOISE_LABEL } from "./clean";
 import type { SourceDetail } from "./types";
-import { canOpenSource, getVisibleContext, type VisibleContext } from "./visibility";
+import { canOpenSource, getVisibleContext, type VisibleContext, refVisible, TEAM } from "./visibility";
 
 export interface Contact {
   id: string;
@@ -332,6 +332,39 @@ export async function getSourceDetail(ref: string, viewerId: string): Promise<So
       body: note.text,
     };
   }
+  return null;
+}
+
+/**
+ * Team profile only: what a reader may know about a cited source they can't open. Kind, date and
+ * whose it is, so they can ask that teammate. Never a subject, a sender's words, a body or a line.
+ */
+export async function restrictedSource(ref: string, contactId: string) {
+  const team = await getVisibleContext(TEAM, contactId);
+  if (!refVisible(team, ref)) return null;
+  const users = await getUsers();
+  const t = /^(.+)#(\d+)$/.exec(ref);
+  if (t) {
+    const m = await q1(`SELECT start_at, attendees FROM meetings WHERE transcript_id = $1`, [t[1]]);
+    if (!m) return null;
+    const owners = ((m.attendees || []) as Attendee[]).filter((a) => a.isInternal).map((a) => a.name);
+    return { ref, type: "transcript" as const, date: m.start_at as string | null, owners, label: `Meeting attended by ${owners.join(", ")}` };
+  }
+  const e = await q1(`SELECT sent_at FROM emails WHERE id = $1`, [ref]);
+  if (e) {
+    const ids = (await q<{ user_id: string }>(`SELECT user_id FROM email_mailboxes WHERE email_id = $1`, [ref])).map((r) => r.user_id);
+    const owners = users.filter((u) => ids.includes(u.id)).map((u) => u.name);
+    return { ref, type: "email" as const, date: e.sent_at as string | null, owners, label: `Email in ${owners.join(" and ")}'s mailbox` };
+  }
+  const n = await q1(`SELECT author_name, kind, created_at, updated_at FROM insights WHERE id = $1 AND deleted_at IS NULL`, [ref]);
+  if (n)
+    return {
+      ref,
+      type: "note" as const,
+      date: (n.updated_at || n.created_at) as string | null,
+      owners: [n.author_name as string],
+      label: `${n.kind === "FEEDBACK" ? "Correction" : "Note"} by ${n.author_name}`,
+    };
   return null;
 }
 

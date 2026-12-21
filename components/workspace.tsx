@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { useTheme } from "next-themes";
-import { CalendarDays, CircleAlert, Inbox, LogOut, Menu, Monitor, Moon, RotateCcw, Sun, X } from "lucide-react";
+import { CalendarDays, CircleAlert, Inbox, Lock, LogOut, Menu, Monitor, Moon, RotateCcw, Sun, Users, X } from "lucide-react";
 import { ViewerContext, fetcher, useViewer } from "@/lib/client";
 import { Avatar, Spinner } from "./ui";
 import { ToastProvider } from "./toast";
@@ -14,7 +14,7 @@ import { HistoryTab, NotesTab } from "./contact-tabs";
 import { SourceDrawer } from "./source-drawer";
 import { CalendarView } from "./calendar-view";
 
-type PageTab = "profile" | "history" | "notes";
+type PageTab = "profile" | "team" | "history" | "notes";
 
 function PageTabs({
   value,
@@ -134,6 +134,7 @@ function Shell({ contactId }: { contactId: string | null }) {
                 onChange={setTab}
                 items={[
                   { value: "profile", label: "Profile" },
+                  { value: "team", label: "Team view" },
                   { value: "history", label: "History" },
                   { value: "notes", label: "Notes" },
                 ]}
@@ -145,6 +146,9 @@ function Shell({ contactId }: { contactId: string | null }) {
                   onShowActivity={() => setTab("history")}
                   onChanged={refreshAll}
                 />
+              )}
+              {tab === "team" && (
+                <TeamView contactId={contactId} onOpenSources={(r) => setSources({ ...r, contactId })} />
               )}
               {tab === "history" && (
                 <div className="max-w-3xl">
@@ -434,6 +438,39 @@ function ThemeToggle() {
           <Icon className="size-3.5" />
         </button>
       ))}
+    </div>
+  );
+}
+
+/**
+ * The shared team profile (stretch goal): one profile per contact, built from everyone's emails,
+ * meetings and notes. Citations to sources you can't open show a lock and only say what kind of
+ * source it is, when, and whose: never its text.
+ */
+function TeamView({ contactId, onOpenSources }: { contactId: string; onOpenSources: (req: SourceRequest) => void }) {
+  const { data: state, error, mutate } = useSWR<ContactState>(`/api/contacts/${contactId}?view=team`, fetcher, {
+    refreshInterval: (d) => (!d || d.status.working || d.status.pending > 0 ? 2000 : 15000),
+  });
+  return (
+    <div className="space-y-5">
+      <div className="flex items-start gap-3 rounded-xl border border-border bg-surface px-4 py-3">
+        <Users className="mt-0.5 size-4 shrink-0 text-accent" />
+        <p className="text-[13.5px] leading-relaxed text-muted">
+          <span className="font-medium text-text">One profile shared by the whole team</span>, built from everyone&apos;s
+          emails, meetings and notes on this account. Citations marked <Lock className="inline size-3 align-[-1px]" /> point
+          to a source you can&apos;t open: you see what it is, when and whose it is, never its text. Facts are written in the
+          agent&apos;s own words; wording copied from any source is removed before it is saved.
+        </p>
+      </div>
+      {error ? (
+        <p className="text-[14px] text-danger">{error.message}</p>
+      ) : !state ? (
+        <p className="flex items-center gap-2 text-[14px] text-muted">
+          <Spinner className="size-4" /> Loading
+        </p>
+      ) : (
+        <ProfileBody state={state} onOpenSources={onOpenSources} onShowActivity={() => {}} onChanged={() => mutate()} />
+      )}
     </div>
   );
 }

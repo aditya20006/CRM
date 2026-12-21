@@ -25,6 +25,8 @@ export interface RefInfo {
   type: "email" | "transcript" | "note";
   date: string | null;
   label: string;
+  /** Team view: a source the reader can't open. Only kind, date and owner are known. */
+  restricted?: boolean;
 }
 
 export interface ContactState {
@@ -38,6 +40,8 @@ export interface ContactState {
   updatedAt: string | null;
   lastChange: { summary: string; created_at: string; mode: string } | null;
   refs: Record<string, RefInfo>;
+  /** "team" for the shared team profile. */
+  view?: "team" | "mine";
   status: {
     working: boolean;
     pending: number;
@@ -94,6 +98,8 @@ export interface NoteRow {
 
 export interface SourceDetail {
   ref: string;
+  /** A team-profile citation the reader can't open: metadata only, no title text, body or lines. */
+  restricted?: boolean;
   type: "email" | "transcript" | "note";
   owners: string[];
   title: string;

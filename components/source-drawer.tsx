@@ -3,7 +3,7 @@
 import clsx from "clsx";
 import { useEffect, useMemo, useRef } from "react";
 import useSWR from "swr";
-import { Mail, Mic, StickyNote, X } from "lucide-react";
+import { Lock, Mail, Mic, StickyNote, X } from "lucide-react";
 import { fetcher, formatDateTime, useViewer } from "@/lib/client";
 import { IconButton, Spinner } from "./ui";
 import type { SourceDetail } from "./types";
@@ -43,7 +43,7 @@ export function SourceDrawer({ request, onClose }: { request: SourceRequest | nu
         </div>
         <div className="scroll-thin flex-1 space-y-4 overflow-y-auto p-5">
           {request.refs.map((ref) => (
-            <SourceCard key={ref} sourceRef={ref} query={request.query} />
+            <SourceCard key={ref} sourceRef={ref} query={request.query} contactId={request.contactId} />
           ))}
         </div>
       </aside>
@@ -57,9 +57,12 @@ const TYPE = {
   note: { Icon: StickyNote, label: "Teammate note" },
 } as const;
 
-export function SourceCard({ sourceRef, query }: { sourceRef: string; query: string }) {
+export function SourceCard({ sourceRef, query, contactId }: { sourceRef: string; query: string; contactId?: string }) {
   const { viewerId } = useViewer();
-  const { data, error } = useSWR<SourceDetail>(`/api/sources?ref=${encodeURIComponent(sourceRef)}&viewer=${viewerId}`, fetcher);
+  const { data, error } = useSWR<SourceDetail>(
+    `/api/sources?ref=${encodeURIComponent(sourceRef)}&viewer=${viewerId}${contactId ? `&contact=${encodeURIComponent(contactId)}` : ""}`,
+    fetcher,
+  );
 
   if (error) return <p className="text-[13px] text-danger">{error.message}</p>;
   if (!data)
@@ -70,6 +73,7 @@ export function SourceCard({ sourceRef, query }: { sourceRef: string; query: str
     );
 
   const { Icon, label } = TYPE[data.type];
+  if (data.restricted) return <RestrictedCard data={data} />;
   const from = data.meta.find((m) => m.label === "From")?.value.replace(/\s*<.*>$/, "");
 
   return (
@@ -105,6 +109,30 @@ export function SourceCard({ sourceRef, query }: { sourceRef: string; query: str
           <HighlightedBody body={data.body ?? ""} query={query} />
         )}
       </div>
+    </article>
+  );
+}
+
+/** A team-profile citation the reader can't open: what it is, when and whose, never its text. */
+function RestrictedCard({ data }: { data: SourceDetail }) {
+  const { Icon, label } = TYPE[data.type];
+  const ask = data.owners.length ? data.owners.map((o) => o.split(" ")[0]).join(" or ") : "its owner";
+  return (
+    <article className="overflow-hidden rounded-xl border border-dashed border-border-strong bg-surface">
+      <header className="px-4 py-3">
+        <p className="flex items-center gap-1.5 text-[12px] font-medium text-subtle">
+          <Icon className="size-3.5" />
+          {label}
+          {data.date && <span className="font-normal">· {formatDateTime(data.date)}</span>}
+        </p>
+        <h3 className="mt-1 flex items-center gap-1.5 text-[14px] font-semibold leading-snug text-text">
+          <Lock className="size-3.5 shrink-0 text-subtle" aria-hidden />
+          {data.title}
+        </h3>
+        <p className="mt-2 text-[13px] leading-relaxed text-muted">
+          You don&apos;t have access to this source, so its text isn&apos;t shown. Ask {ask} if you need the details.
+        </p>
+      </header>
     </article>
   );
 }

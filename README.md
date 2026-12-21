@@ -5,6 +5,7 @@ A CRM side panel that turns a contact's emails, meeting transcripts and notes in
 **Highlights**
 
 - **Per-teammate isolation, enforced in code.** One visibility gate filters sources before any prompt exists, and every citation is checked again after the model answers. A teammate's profile can't contain anything they can't open.
+- **A shared Team view without leaking raw text (stretch goal).** One profile per contact from everyone's sources; citations you can't open show only kind, date and owner, and code removes any wording copied from a source.
 - **Citations checked after every model call.** Unknown or invisible source ids are dropped, and claims left without a source are discarded.
 - **Near-zero model calls for noise and deletes.** Auto-replies, notifications and note deletions are handled by rules; new activity is a small patch, never a rebuild.
 - **Never a broken profile.** Queue plus per-profile lease locks, retries, a fallback chain of models, and the last good version stays live if everything fails.
@@ -67,8 +68,9 @@ Seed teammates: **Priya Nair** (Account Executive), **Dev Patel** (Solutions Arc
    - *Maya added a correction* (Epic, not Oracle Health): Maya's Elena profile; corrections outrank older evidence.
    - *Meeting recorded* with Jordan (Priya and Dev attended): the Austin move, the $120K Q1 budget and the no-third-party-JS rule.
    Then open **History** to see each version's trigger, diff and token cost.
-5. **Correct the agent.** Hover a claim, click the pencil and type a correction. Your profile updates in 10–30 seconds; the changed claim is highlighted.
-6. **Log activity** pastes any email or a `Speaker: text` transcript. **Reset** (sidebar) restores the seed data.
+5. **Open the Team view tab.** One shared profile built from all three teammates' sources. As Maya, chips with a lock point to emails in Priya's or Dev's mailbox: clicking one shows "Email in Priya Nair's mailbox" and its date, never its text.
+6. **Correct the agent.** Hover a claim, click the pencil and type a correction. Your profile updates in 10–30 seconds; the changed claim is highlighted.
+7. **Log activity** pastes any email or a `Speaker: text` transcript. **Reset** (sidebar) restores the seed data.
 
 ---
 
@@ -178,9 +180,27 @@ A first build of all profiles is 8 calls (Maya has no activity with Jordan). The
 - **Failure never breaks a profile.** Provider 429/5xx/timeouts retry with backoff. Malformed JSON gets one repair turn and lenient schema coercion. If it still fails, the previous version stays live, the changes are marked *failed* with the reason, and the UI offers **Retry**. Failed builds are not retried automatically, which protects free-tier rate limits.
 - **Optimistic save.** The new profile is written only while the lock token still matches. Every version is kept in `viewer_profile_versions` with its diff and trigger.
 
-## One profile per teammate (isolation)
+## Private sources: two views of every contact (stretch goal)
 
-The stretch goal asks how a *shared* profile can show citations without leaking restricted sources. I implemented it first as one shared profile with restricted claims masked, and replaced it: a masked claim still leaks (even "a private source says the budget needs sign-off" tells the reader the budget needs sign-off), and a model that has read every mailbox can blend private facts into public sentences in ways no citation filter can catch. The robust answer is to never give the model anything the reader can't see. So every teammate gets their own profile of each contact, generated only from what they can see: nine profiles in the demo (3 teammates x 3 contacts). Citations are still shown, and every one of them opens, because it can only point to a source its reader has access to.
+The stretch goal asks how a *shared* profile can show citations without leaking restricted raw source text. The app has both:
+
+- **Team view** (the stretch goal as asked). One shared profile per contact, built from every teammate's emails, meetings and notes. Everyone reads the same profile. Citations to a source you can't open show a lock and resolve to **metadata only**: what kind of source it is, when, and whose it is ("Email in Dev Patel's mailbox"), so you can ask that teammate. Never its subject, body, transcript lines or note text.
+- **Profile** (the default, "My view"). Each teammate's own profile, built only from what they can see. It goes further than the stretch goal: a shared profile protects the raw text but still states facts from other people's sources, while My view never contains anything its reader can't open.
+
+How the Team view keeps raw text out (`lib/shared.ts`, `restrictedSource` in `lib/evidence.ts`):
+
+1. **Facts, not wording.** The team prompt tells the model to state facts in its own words and never quote a source. Code enforces it before anything is stored: any sentence in the profile, its History diff or its update summary that repeats 10 or more consecutive words of any source of the contact is removed (`stripVerbatim`).
+2. **Restricted citations are metadata only.** `/api/sources` returns the full source only if the reader can open it (`canOpenSource`). For a team-profile citation they can't open it returns kind, date and owner; without the team context it returns 404.
+3. **Queue labels without subjects.** The team profile's update queue records only what kind of thing arrived ("New email", "A teammate edited a note"), never a sender or subject, so History can't leak them either.
+4. **Same pipeline.** The team profile is the pseudo-viewer `team` (not a user id, so no session can be it) in the same tables, locks, queue and validation as every personal profile. Every incoming item also queues an update for it; corrections stay on your own profile.
+
+![Team view: Dev opens a claim citing one of his own emails and one locked email from Priya and Maya's mailboxes](docs/images/team-view.jpg)
+
+Trade-off, stated plainly: the Team view protects raw text, not facts. If only Priya received "the budget needs a $50K sign-off", Maya's Team view can say so (citing a locked email in Priya's mailbox). When facts themselves must stay private, use My view.
+
+### My view: one profile per teammate
+
+Every teammate gets their own profile of each contact, generated only from what they can see: nine profiles in the demo (3 teammates x 3 contacts). Citations are always openable, because they can only point to a source the reader has access to. I first built the shared profile with *claims* masked and dropped that approach: a masked claim still leaks the fact, and a model that read every mailbox blends private details into ordinary sentences.
 
 - **Visibility rules** live in one module, `lib/visibility.ts`:
   - Email: the teammate has a mailbox copy of that message (`email_mailboxes`) and it is linked to the contact. Checked per message, never per thread.
@@ -200,6 +220,7 @@ The stretch goal asks how a *shared* profile can show citations without leaking 
 - `npm run test:real` (`node scripts/qa-isolation.mjs`): resets, builds all nine profiles with the real model, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
 - The stub model runs the same isolation checks with a model that echoes everything it is given and deliberately cites other teammates' sources, so a leak or a missing provenance check cannot hide. No model quota needed.
 - `npm run test:order` (`--g1 --stub`): rebuilds Elena in both orders and concurrently, checking nobody's output cites a source they can't see.
+- The Team view is checked in `npm test` too, for every teammate and contact, before and after the live events: every citation the reader can't open is marked restricted, opening it returns metadata only (and 404 without the team context), and no text in the team profile repeats 10+ words of any source. The stub model echoes source text on purpose, so the wording guard is exercised. `node scripts/qa-isolation.mjs --team` runs the same checks on the current data (for example after a real-model build).
 
 ### Shared fact cache (experimental, off by default)
 

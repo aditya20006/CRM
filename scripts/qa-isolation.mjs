@@ -14,7 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const seed = JSON.parse(fs.readFileSync(path.join(ROOT, "data", "seed.json"), "utf8"));
 const OUT = process.env.QA_OUT || path.join(ROOT, ".data", "qa-isolation.json");
 const noReset = process.argv.includes("--no-reset");
-const MODE = process.argv.includes("--g1") ? "g1" : process.argv.includes("--stub") ? "stub" : "full";
+const MODE = process.argv.includes("--g1") ? "g1" : process.argv.includes("--team") ? "team" : process.argv.includes("--stub") ? "stub" : "full";
 const G1_STUB = MODE === "g1" && process.argv.includes("--stub");
 
 const VIEWERS = { priya: "user_priya", dev: "user_dev", maya: "user_maya" };
@@ -359,6 +359,91 @@ function checkCaptures(phase, allCaps, allowed, expectPairs, requireCall = true)
     }
 }
 
+/* ---------------- Shared team profile (stretch goal) ---------------- */
+// Raw text of every source in the dataset, as runs of TEAM_WORDS words (same normalisation as lib/shared.ts).
+const TEAM_WORDS = 10;
+const words = (t) => (t ?? "").toLowerCase().replace(/[^a-z0-9$%\s]+/g, " ").split(/\s+/).filter(Boolean);
+const SOURCE_RUNS = (() => {
+  const set = new Set();
+  const add = (t) => {
+    const w = words(t);
+    for (let i = 0; i + TEAM_WORDS <= w.length; i++) set.add(w.slice(i, i + TEAM_WORDS).join(" "));
+  };
+  for (const e of seed.emails) [e.subject, e.bodyText].forEach(add);
+  for (const t of seed.meetingTranscripts) t.entries.forEach((x) => add(x.text));
+  for (const i of seed.contactInsights) add(i.text);
+  for (const e of seed.simulatedLiveEvents) {
+    const p = e.payload;
+    if (p.email) [p.email.subject, p.email.bodyText].forEach(add);
+    if (p.transcript) p.transcript.entries.forEach((x) => add(x.text));
+    if (p.insight) add(p.insight.text);
+    if (p.text) add(p.text);
+  }
+  return set;
+})();
+const copiesSource = (t) => {
+  const w = words(t);
+  for (let i = 0; i + TEAM_WORDS <= w.length; i++) if (SOURCE_RUNS.has(w.slice(i, i + TEAM_WORDS).join(" "))) return true;
+  return false;
+};
+const RESTRICTED_LABEL = /^(Email in .+ mailbox|Meeting attended by .+|(Note|Correction) by .+)$/;
+
+/**
+ * One shared profile per contact, read by every teammate. It may state facts from anyone's sources, but:
+ * a citation the reader can't open is marked restricted and resolves to metadata only (kind, date, owner),
+ * and no text anywhere in the profile repeats 10+ words of any source.
+ */
+async function teamCheck(phase, sessions, vis) {
+  for (const [cn, cid] of Object.entries(CONTACTS)) {
+    const started = Date.now();
+    for (;;) {
+      const s = await sessions.priya(`/api/contacts/${cid}?view=team`);
+      if (s.status.lastError) throw new Error(`Team profile of ${cn} failed: ${s.status.lastError}`);
+      if (s.profile && !s.status.working && !s.status.pending) break;
+      if (Date.now() - started > 30 * 60_000) throw new Error(`Timed out waiting for the team profile of ${cn}`);
+      process.stdout.write(`  ${phase}: waiting for team/${cn} (${Math.round((Date.now() - started) / 1000)}s)\n`);
+      await sleep(5000);
+    }
+  }
+  let restrictedSeen = 0;
+  for (const [vn, get] of Object.entries(sessions))
+    for (const [cn, cid] of Object.entries(CONTACTS)) {
+      const pair = `${vn}->${cn}`;
+      const s = await get(`/api/contacts/${cid}?view=team`);
+      const p = s.profile;
+      check(phase, pair, "team view returns the shared team profile", s.view === "team" && p && s.version > 0, `view=${s.view} version=${s.version}`);
+      if (!p) continue;
+      const texts = [
+        { where: "summary", text: p.summary.text },
+        ...Object.entries(p.sections).flatMap(([k, cs]) => cs.flatMap((c) => [{ where: k, text: c.text }, { where: `${k}.label`, text: c.label ?? "" }])),
+        ...(p.events ?? []).flatMap((e) => [{ where: "event", text: e.title }, { where: "event", text: e.detail ?? "" }]),
+        { where: "update banner", text: s.lastChange?.summary ?? "" },
+      ];
+      const copied = texts.filter((t) => copiesSource(t.text));
+      check(phase, pair, `no text in the team profile repeats ${TEAM_WORDS}+ words of a source (${texts.length} texts)`, !copied.length, show(copied));
+      const refs = Object.keys(s.refs);
+      const hidden = refs.filter((r) => !refAllowed(vis[vn][cn], r));
+      const open = refs.filter((r) => refAllowed(vis[vn][cn], r));
+      restrictedSeen += hidden.length;
+      check(phase, pair, `citations you can't open are marked restricted (${hidden.length} of ${refs.length})`, hidden.every((r) => s.refs[r].restricted),
+        hidden.filter((r) => !s.refs[r].restricted).join(", "));
+      check(phase, pair, "citations you can open are not marked restricted", open.every((r) => !s.refs[r].restricted),
+        open.filter((r) => s.refs[r].restricted).join(", "));
+      const badLabels = hidden.filter((r) => !RESTRICTED_LABEL.test(s.refs[r].label) || copiesSource(s.refs[r].label));
+      check(phase, pair, "restricted chips show only kind and owner", !badLabels.length, badLabels.map((r) => `${r}: ${s.refs[r].label}`).join(" | "));
+      const leaks = [];
+      for (const r of hidden) {
+        const d = await get(`/api/sources?ref=${encodeURIComponent(r)}&contact=${cid}`);
+        const raw = JSON.stringify(d);
+        if (!d.restricted || d.body || d.context || d.meta?.length || !RESTRICTED_LABEL.test(d.title) || copiesSource(raw)) leaks.push(`${r}: ${raw.slice(0, 160)}`);
+        const direct = await get(`/api/sources?ref=${encodeURIComponent(r)}`).then(() => "opened", () => "refused");
+        if (direct !== "refused") leaks.push(`${r}: opened without the team context`);
+      }
+      check(phase, pair, `opening a restricted citation returns metadata only (${hidden.length} checked)`, !leaks.length, leaks.slice(0, 3).join(" | "));
+    }
+  check(phase, "all", "the team view cites sources some readers can't open (the case under test)", restrictedSeen > 0, `${restrictedSeen} restricted citations`);
+}
+
 /** Who can see each source, per contact, from the dataset rules: source id -> sorted viewer ids. */
 function audiences(applied) {
   const vis = visibleSets(applied);
@@ -477,6 +562,7 @@ async function stubTest(sessions) {
     }
     // The stub echoes every fact it is given, so the leak strings test exactly what reached each prompt.
     await runPhase("stub-baseline", sessions, { content: false });
+    await teamCheck("team-baseline", sessions, base);
     await stub(true); // clears the captures
     await call("/api/debug/facts", { method: "POST", body: JSON.stringify({ resetReads: true }) });
     console.log("Stub: apply all 7 live events...");
@@ -494,6 +580,7 @@ async function stubTest(sessions) {
     checkCaptures("stub:live", caps1, either, LIVE_TOUCHES, false);
     if (facts) await checkShared("stub:live", caps1, new Set(seed.simulatedLiveEvents.map((e) => e.eventId)), call);
     await runPhase("stub-live", sessions, { content: false });
+    await teamCheck("team-live", sessions, live);
     if (facts) await poisonTest(sessions);
   } finally {
     await stub(false);
@@ -577,6 +664,12 @@ const costs = {};
 for (const [vn, uid] of Object.entries(VIEWERS)) sessions[vn] = await session(uid);
 
 if (MODE === "stub") await stubTest(sessions);
+else if (MODE === "team") {
+  // The shared team profile as it is now (real model or stub), without a reset.
+  const ev = await sessions.priya("/api/live-events");
+  const applied = new Set(ev.events.filter((e) => e.appliedAt).map((e) => e.id));
+  await teamCheck("team", sessions, visibleSets(applied));
+}
 else if (MODE === "g1") await g1Test(sessions);
 else if (!noReset) {
   // Model usage per purpose, measured by the server, for the cost report.

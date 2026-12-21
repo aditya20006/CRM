@@ -10,6 +10,7 @@ import {
   Clock,
   History,
   Layers,
+  Lock,
   Mail,
   MessagesSquare,
   Mic,
@@ -36,6 +37,8 @@ export interface SourceRequest {
   refs: string[];
   /** Text to look for inside each source, so the matching passage can be highlighted. */
   query: string;
+  /** Team view: lets the drawer describe sources the reader can't open (metadata only). */
+  contactId?: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -212,6 +215,7 @@ export function ProfileBody({
       onChanged();
     },
     contactId: contact.id,
+    readOnly: state.view === "team",
   };
   const section = (key: SectionKey, variant: Variant = "list") => (
     <Section key={key} section={key} claims={profile.sections[key]} variant={variant} {...shared} />
@@ -287,7 +291,7 @@ function EmptyProfile({ state, onChanged }: { state: ContactState; onChanged: ()
           variant="primary"
           onClick={async () => {
             try {
-              await api(`/api/contacts/${contact.id}/actions`, { json: { action: "retry" } });
+              await api(`/api/contacts/${contact.id}/actions`, { json: { action: "retry", view: state.view } });
               onChanged();
             } catch (e) {
               toast((e as Error).message, "error");
@@ -471,6 +475,8 @@ interface SectionProps {
   pendingClaims: Record<string, number>;
   onCorrected: (id: string) => void;
   contactId: string;
+  /** Team view: no corrections from here (a correction is a private note on your own profile). */
+  readOnly?: boolean;
 }
 
 /** Urgent first, then the most recent. */
@@ -617,7 +623,7 @@ function ClaimRow(props: SectionProps & { claim: Claim; last: boolean }) {
         <div className="min-w-0 flex-1 pb-5">
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">{body}</div>
-            {pencil}
+            {!props.readOnly && pencil}
           </div>
           {extras}
         </div>
@@ -659,7 +665,7 @@ function ClaimRow(props: SectionProps & { claim: Claim; last: boolean }) {
             body
           )}
         </div>
-        {pencil}
+        {!props.readOnly && pencil}
       </div>
       {extras}
     </li>
@@ -681,6 +687,7 @@ function ClaimMeta({
   const byType = (["email", "transcript", "note"] as const)
     .map((t) => ({ t, n: mine.filter((r) => refs[r]?.type === t).length }))
     .filter((x) => x.n > 0);
+  const locked = mine.filter((r) => refs[r]?.restricted).length;
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-subtle">
       {fresh && <span className="rounded-full bg-accent-soft px-1.5 py-px text-[11.5px] font-medium text-accent">Updated</span>}
@@ -709,6 +716,12 @@ function ClaimMeta({
               </span>
             );
           })}
+          {locked > 0 && (
+            <span className="inline-flex items-center gap-1 text-subtle" title={`${locked} you can't open`}>
+              <Lock className="size-3" aria-hidden />
+              {locked}
+            </span>
+          )}
         </button>
       )}
     </div>

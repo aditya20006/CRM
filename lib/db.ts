@@ -134,6 +134,10 @@ async function init() {
     `INSERT INTO viewer_profiles (contact_id, viewer_id, version)
      SELECT c.id, u.id, 0 FROM contacts c CROSS JOIN users u ON CONFLICT DO NOTHING`,
   );
+  // Plus one shared team profile per contact (viewer_id 'team', see lib/visibility.ts).
+  await db.query(
+    `INSERT INTO viewer_profiles (contact_id, viewer_id, version) SELECT c.id, 'team', 0 FROM contacts c ON CONFLICT DO NOTHING`,
+  );
 }
 
 /** Ensures schema + seed data exist. Safe to call on every request. */

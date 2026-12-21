@@ -9,7 +9,14 @@ import { q, q1 } from "./db";
  *   it is linked to the contact. Checked per message, never per thread.
  * - Meeting and transcript: the viewer is an internal attendee.
  * - Note (insight): see canViewInsight.
+ *
+ * TEAM is the shared team profile (the stretch goal): it is built from every source linked to
+ * the contact, so it never reaches a person directly. People read it through queries.teamState,
+ * where any source they can't open is reduced to metadata (kind, date, owner): never its text.
  */
+
+/** Pseudo-viewer of the shared team profile. Not a user id, so no session can ever be it. */
+export const TEAM = "team";
 
 export interface InsightLike {
   user_id?: string | null;
@@ -34,7 +41,12 @@ export interface VisibleContext {
 }
 
 const emailRows = (viewerId: string, contactId: string) =>
-  q<{ id: string }>(
+  viewerId === TEAM
+    ? q<{ id: string }>(
+        `SELECT e.id FROM emails e JOIN contact_email_links l ON l.email_id = e.id AND l.contact_id = $1 ORDER BY e.id`,
+        [contactId],
+      )
+    : q<{ id: string }>(
     `SELECT e.id FROM emails e
        JOIN contact_email_links l ON l.email_id = e.id AND l.contact_id = $2
        JOIN email_mailboxes m ON m.email_id = e.id AND m.user_id = $1
@@ -43,7 +55,7 @@ const emailRows = (viewerId: string, contactId: string) =>
   );
 
 const meetingRows = async (viewerId: string, contactId: string) => {
-  const viewer = await q1<{ email: string }>(`SELECT email FROM users WHERE id = $1`, [viewerId]);
+  const viewer = viewerId === TEAM ? { email: "" } : await q1<{ email: string }>(`SELECT email FROM users WHERE id = $1`, [viewerId]);
   if (!viewer) return [];
   const rows = await q<{ transcript_id: string; attendees: { email: string; isInternal: boolean }[]; lines: number }>(
     `SELECT m.transcript_id, m.attendees,
@@ -52,6 +64,7 @@ const meetingRows = async (viewerId: string, contactId: string) => {
     [JSON.stringify([contactId])],
   );
   const me = viewer.email.toLowerCase();
+  if (viewerId === TEAM) return rows;
   return rows.filter((m) => (m.attendees ?? []).some((a) => a.isInternal && a.email.toLowerCase() === me));
 };
 
@@ -60,7 +73,7 @@ const insightRows = async (viewerId: string, contactId: string) => {
     `SELECT id, user_id, updated_at, created_at FROM insights WHERE contact_id = $1 AND deleted_at IS NULL ORDER BY id`,
     [contactId],
   );
-  return rows.filter((r) => canViewInsight(viewerId, r));
+  return viewerId === TEAM ? rows : rows.filter((r) => canViewInsight(viewerId, r));
 };
 
 /** The only emails, transcripts and notes the model may see for this viewer and contact. */

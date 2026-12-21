@@ -1,17 +1,30 @@
 import { q, q1 } from "./db";
-import { describeRefs } from "./evidence";
+import { describeRefs, restrictedSource } from "./evidence";
 import { llmConfigured, modelName } from "./llm";
 import { SECTION_KEYS, type CalEvent, type Profile } from "./types";
 import { PRIVATE_REASON, awayTitle, cleanText } from "./text";
 import { parseOutOfOffice } from "./ooo";
-import { canViewInsight, getVisibleContext, type VisibleContext } from "./visibility";
+import { canViewInsight, getVisibleContext, TEAM, type VisibleContext } from "./visibility";
 import type { Pair } from "./agent";
 
 /**
- * Everything here reads ONE viewer's own profile. There is no shared profile,
- * no per-claim masking and no "private" placeholder: a viewer's profile only
- * ever contains what was generated from their own visible sources.
+ * Everything here reads ONE viewer's own profile: it only ever contains what was generated
+ * from their own visible sources. The one exception is the shared team profile (viewer TEAM),
+ * read by a person (the reader): its citations to sources the reader can't open are described
+ * by metadata only (restrictedSource), never by their text.
  */
+
+/** Chips for the team profile: normal for sources the reader can open, metadata only otherwise. */
+async function teamRefs(refs: string[], reader: string, contactId: string) {
+  const mine = await describeRefs(refs, await getVisibleContext(reader, contactId));
+  const out: Record<string, { type: "email" | "transcript" | "note"; date: string | null; label: string; restricted?: boolean }> = { ...mine };
+  for (const r of refs) {
+    if (out[r]) continue;
+    const meta = await restrictedSource(r, contactId);
+    if (meta) out[r] = { type: meta.type, date: meta.date, label: meta.label, restricted: true };
+  }
+  return out;
+}
 
 /** Absences never reveal why (also for events saved before this rule existed). */
 const neutralAway = (e: CalEvent): CalEvent =>
@@ -30,7 +43,7 @@ export async function listContacts(viewerId: string) {
   );
 }
 
-export async function contactState(contactId: string, viewerId: string) {
+export async function contactState(contactId: string, viewerId: string, reader?: string) {
   const contact = await q1(`SELECT * FROM contacts WHERE id = $1`, [contactId]);
   if (!contact) return null;
   const p = await q1(
@@ -86,7 +99,8 @@ export async function contactState(contactId: string, viewerId: string) {
     version: p?.version ?? 0,
     updatedAt: p?.updated_at ?? null,
     lastChange: lastVersion ? { summary: lastVersion.summary, created_at: lastVersion.created_at, mode: lastVersion.mode } : null,
-    refs: await describeRefs([...refs], visible),
+    refs: viewerId === TEAM && reader ? await teamRefs([...refs], reader, contactId) : await describeRefs([...refs], visible),
+    view: viewerId === TEAM ? ("team" as const) : ("mine" as const),
     status: {
       // Only an active lease means work is running; "processing" rows without
       // one are orphans that the next worker re-queues.

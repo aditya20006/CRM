@@ -1,5 +1,6 @@
 import { after, NextResponse } from "next/server";
 import { processProfile, type Pair } from "./agent";
+import { TEAM } from "./visibility";
 
 export function json(data: unknown, status = 200) {
   return NextResponse.json(data, { status, headers: { "Cache-Control": "no-store" } });
@@ -43,7 +44,8 @@ export function scheduleParallel(pairs: Pair[]) {
  * is sent. Different profiles run side by side; each one debounces its own burst.
  */
 export function schedule(pairs: Pair[], debounceMs?: number) {
-  const list = uniq(pairs);
+  // New activity for anyone also updates the shared team profile of that contact.
+  const list = uniq([...pairs, ...pairs.map((p) => ({ contactId: p.contactId, viewerId: TEAM }))]);
   if (!list.length) return;
   after(() => runPool(list, (p) => processProfile(p, { debounceMs })));
 }
