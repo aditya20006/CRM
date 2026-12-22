@@ -4,8 +4,8 @@ A CRM side panel that turns a contact's emails, meeting transcripts and notes in
 
 **Highlights**
 
-- **Per-teammate isolation, enforced in code.** One visibility gate filters sources before any prompt exists, and every citation is checked again after the model answers. A teammate's profile can't contain anything they can't open.
-- **A shared Team view without leaking raw text (stretch goal).** One profile per contact from everyone's sources; citations you can't open show only kind, date and owner, and code removes any wording copied from a source.
+- **Per-teammate isolation, enforced in code.** One visibility gate filters sources before any prompt exists, and every citation is checked again after the model answers. A teammate's own profile (the default view) can't contain anything they can't open.
+- **A shared Team view without leaking raw text (stretch goal).** One profile per contact from everyone's sources; citations you can't open show only kind, date and owner, and code removes any wording copied from a source. It protects the text of a private source, not the facts in it (see the trade-off below).
 - **Citations checked after every model call.** Unknown or invisible source ids are dropped, and claims left without a source are discarded.
 - **Near-zero model calls for noise and deletes.** Auto-replies, notifications and note deletions are handled by rules; new activity is a small patch, never a rebuild.
 - **Never a broken profile.** Queue plus per-profile lease locks, retries, a fallback chain of models, and the last good version stays live if everything fails.
@@ -14,7 +14,7 @@ A CRM side panel that turns a contact's emails, meeting transcripts and notes in
 ![Call brief for Marcus Vance](docs/images/profile.jpg)
 ![Source drawer with the supporting sentence highlighted](docs/images/source-drawer.jpg)
 
-- **Live demo:** https://contact-profile-agent.vercel.app (sign-in password shared separately). All nine profiles are pre-built, so browsing costs no model calls; replaying live events and corrections do use the model (free tier, about 50 requests a day, so updates can take a minute).
+- **Live demo:** https://contact-profile-agent.vercel.app (sign-in password shared separately). The personal profiles are pre-built, so browsing them costs no model calls; the first time a contact's Team view is opened it is built with one call. Replaying live events and corrections do use the model (free tier, about 50 requests a day, so updates can take a minute).
 - **Stack:** Next.js 16 (App Router, TypeScript, Tailwind v4), Postgres (Neon in production, embedded PGlite locally), OpenRouter for the model (`z-ai/glm-5.3:free`, with Nemotron and Gemma as fallbacks) and Google Gemini as the automatic backup.
 - **Deploying:** see [DEPLOY.md](DEPLOY.md) for step-by-step instructions (GitHub → Vercel → Neon → OpenRouter).
 
@@ -59,8 +59,8 @@ Seed teammates: **Priya Nair** (Account Executive), **Dev Patel** (Solutions Arc
 
 1. **Sign in as Priya and open Marcus Vance.** The top card is the call brief: a one-line headline, last contact, the next meeting, what the profile was built from, and anything time-sensitive. Below it, sections grouped by what matters (Priorities, Concerns and risks, How to work with Marcus, What has changed, Role, People around Marcus, Worth asking).
 2. **Trace a claim.** Click a source chip under any claim (mail, mic or note icon). The drawer shows the cleaned email, the transcript lines around the quote (with a warning when the speaker label is unverified), or the note, with the matching sentences highlighted.
-3. **Show isolation.** Sign out and sign in as **Maya**: her Marcus profile is built only from her own mailbox, meetings and notes, so Priya-only facts (Dan Kowalski, the $50K sign-off) are absent. Her Jordan page says "No shared activity yet": no model call, no History.
-4. **Replay live CRM activity.** Open **Incoming activity** and **Sync all** (or one by one). Each event reaches only the teammates who can see it:
+3. **Show isolation.** Sign out and sign in as **Maya**: her Marcus profile is built only from her own mailbox, meetings and notes, so Priya-only facts (Dan Kowalski, the $50K sign-off) are absent from it. Her Jordan page says "No shared activity yet": no model call, no History.
+4. **Replay live CRM activity.** Open **Incoming activity** and **Sync all** (or one by one). Each event reaches only the personal profiles of teammates who can see it, plus the contact's shared team profile:
    - *Email from Jordan* (pre-BFCM freeze): Priya's and Dev's Jordan profiles.
    - *Dev deleted a note* (the rumour that Elena might leave): Dev's Elena profile only. Rules drop what relied on it, without a model call; History never repeats what the note said.
    - *Email from Marcus* (a permanent CISO started) and *Priya edited a note* two minutes later: all three Marcus profiles update; Priya's burst is coalesced into one model call. "Interim InfoSec lead" moves to **What has changed**.
@@ -68,8 +68,8 @@ Seed teammates: **Priya Nair** (Account Executive), **Dev Patel** (Solutions Arc
    - *Maya added a correction* (Epic, not Oracle Health): Maya's Elena profile; corrections outrank older evidence.
    - *Meeting recorded* with Jordan (Priya and Dev attended): the Austin move, the $120K Q1 budget and the no-third-party-JS rule.
    Then open **History** to see each version's trigger, diff and token cost.
-5. **Open the Team view tab.** One shared profile built from all three teammates' sources. As Maya, chips with a lock point to emails in Priya's or Dev's mailbox: clicking one shows "Email in Priya Nair's mailbox" and its date, never its text.
-6. **Correct the agent.** Hover a claim, click the pencil and type a correction. Your profile updates in 10–30 seconds; the changed claim is highlighted.
+5. **Open the Team view tab.** One shared profile built from all three teammates' sources. As Maya, chips with a lock point to emails in Priya's or Dev's mailbox: clicking one shows "Email in Priya Nair's mailbox" and its date, never its text. The team profile can state facts Maya's own profile leaves out (step 3): that is the difference between the two views, and the trade-off explained [below](#private-sources-two-views-of-every-contact-stretch-goal).
+6. **Correct the agent.** Hover a claim, click the pencil and type a correction. Your profile usually updates within a minute on the free models; the changed claim is highlighted.
 7. **Log activity** pastes any email or a `Speaker: text` transcript. **Reset** (sidebar) restores the seed data.
 
 ---
@@ -92,6 +92,7 @@ Seed teammates: **Priya Nair** (Account Executive), **Dev Patel** (Solutions Arc
 | Open questions or gaps | **Worth asking** | |
 | When it was last updated | "Updated …" in the contact header; **History** lists every version | `GET /api/contacts/:id` (profile), `GET /api/contacts/:id/activity` (versions) |
 | Traceable citations | Source chip under each claim opens the email, transcript lines or note | `GET /api/sources` |
+| Stretch goal: shared profile, private sources | **Team view** tab; locked citations show kind, date and owner only | `GET /api/contacts/:id?view=team`, `GET /api/sources?ref=…&contact=:id` |
 | Trigger or watch live updates | Update banner and highlighted changes; **Rebuild** / **Retry** in the ⋯ menu | `POST /api/contacts/:id/actions` `{action:"rebuild"\|"retry"}` |
 
 Every API call acts as the signed-in teammate (session cookie from `POST /api/auth`).
@@ -124,12 +125,13 @@ seed.json / live events / UI
 ```
 
 - `lib/visibility.ts`: the single visibility gate (mailbox copies, meeting attendance, note authorship) and fan-out.
-- `lib/clean.ts`: deterministic email cleaning (cuts Gmail/Outlook quoted history, `CAUTION`/`[EXTERNAL]` banners, legal footers, mobile signatures) and noise classification (auto-replies, calendar notifications, GitHub/Docs/DocuSign/service-desk/billing/newsletter senders).
+- `lib/clean.ts`: deterministic email cleaning (cuts Gmail/Outlook quoted history, `CAUTION`/`[EXTERNAL]` banners, common legal footers, mobile signatures) and noise classification (auto-replies, calendar notifications, GitHub/Docs/DocuSign/service-desk/billing/newsletter senders).
 - `lib/evidence.ts`: renders the visible evidence as compact, citation-tagged text. Every line carries an id (`email_041`, `transcript_006#7`, `insight_003`) and a role label (*THE CONTACT*, *Northstar colleague*, *our teammate*, *unidentified speaker*).
 - `lib/prompts.ts`: grounding, attribution and precedence rules shared by the full-build and patch prompts.
 - `lib/agent.ts`: the worker (locking, queue, full build, incremental patch, provenance validation, versioning).
 - `lib/llm.ts`: provider adapter (OpenAI-compatible `fetch`) with the OpenRouter → Gemini fallback chain, timeouts, retries, JSON extraction and one repair turn.
-- `lib/queries.ts`: what the UI reads, always one teammate's own data. `app/api/*`: REST endpoints. `components/*`: the UI.
+- `lib/shared.ts`: the shared team profile's extra prompt rules and the guard that removes copied wording.
+- `lib/queries.ts`: what the UI reads: the signed-in teammate's own data, or the team profile with citations they can't open reduced to metadata. `app/api/*`: REST endpoints. `components/*`: the UI.
 - `lib/facts.ts`: the optional shared fact cache (see below; off by default).
 
 ### Profile shape
@@ -149,23 +151,23 @@ Stable claim ids let patches target exact claims, let corrections attach to a cl
 
 | Situation | What happens | Model calls |
 |---|---|---|
-| First view of a contact | One call over that teammate's cleaned, de-duplicated history. Quoted chains, banners and footers are stripped at ingestion; automated mail is excluded. Measured on the live deployment: 3.0k–14.4k input tokens, 8.3k on average, 1–2 minutes on free models. | 1 per teammate |
+| First view of a contact | One call over that teammate's cleaned, de-duplicated history. Quoted chains, banners and footers are stripped at ingestion; automated mail is excluded. Measured on the live deployment: 3.0k–14.4k input tokens, 8.3k on average, 1–2 minutes on free models. | 1 per teammate, plus 1 for the team profile |
 | No shared activity | Empty state, no prompt at all. | 0 |
-| New email / transcript / note | **Patch** call: that teammate's current profile + only the new evidence, plus the existing claims it might make outdated. History is never re-sent. Measured: about 5.8k input tokens on average. | 1 per teammate who can see it |
-| Several events back to back | Debounced and coalesced per profile: all queued changes go into one patch. | 1 total |
+| New email / transcript / note | **Patch** call: that teammate's current profile + only the new evidence, plus the existing claims it might make outdated. History is never re-sent. Measured: about 5.8k input tokens on average. | 1 per teammate who can see it, plus 1 for the team profile |
+| Several events back to back | Debounced and coalesced per profile: all queued changes go into one patch. | 1 per profile |
 | Auto-reply, calendar, notification | Classified at ingestion, recorded as *filtered*. | 0 |
 | Note deleted | Rules: drop the citation; drop claims left with no sources. | 0 (a re-check only if a claim partly relied on it) |
 | Nothing visible changed | The profile's cache key (hash of its visible sources) is unchanged, so nothing runs. | 0 |
 
-A first build of all profiles is 8 calls (Maya has no activity with Jordan). The 7 live events cost 6–7 calls with **Sync all**, because events that reach the same profile together are coalesced into one patch; synced one at a time they cost about 9 (2 + 0 + 3 + 1 + 0 + 1 + 2, plus a possible re-check after the note deletion). Every call's tokens, model and duration are stored on the version and shown in **History**. A full **Rebuild** is in the ⋯ menu.
+A first build of everything is 11 calls: 8 personal profiles (Maya has no activity with Jordan) and 3 team profiles. The 7 live events cost 9 calls with **Sync all** (6 personal, 3 team), because events that reach the same profile together are coalesced into one patch; synced one at a time they cost 14 (9 personal, 5 team). Counted with the stub model; a re-check after the note deletion can add one. Every call's tokens, model and duration are stored on the version and shown in **History**. A full **Rebuild** is in the ⋯ menu.
 
 ---
 
 ## Accuracy and grounding
 
-- **Citations are enforced in code, not just asked for.** After every call, each cited id is checked against the evidence that exists for that contact. Unknown ids are dropped, and any claim (other than an open question) left without a valid source is discarded.
-- **Noisy threads.** Only emails linked to the contact are used; unrelated mailbox traffic (standups, other prospects, alerts, newsletters) never reaches the prompt. Each email is cleaned once at ingestion (quoted Gmail/Outlook history, `[EXTERNAL]`/`CAUTION` banners, legal footers, mobile signatures cut), and automated mail (auto-replies, calendar notifications, tool alerts) is stored as *filtered* and skipped. In threads where the contact is only CC'd or colleagues talk among themselves, each message is labelled by sender role, so other people's statements are not attributed to the contact.
-- **Who said it.** Senders are labelled relative to the contact (the contact / their colleague / our teammate), so "Rachel said they're a GCP shop" is not recorded as Marcus's view. Claims carry a `basis`, shown as *Said by Marcus*, *From their team*, *From our team* or *Team correction*.
+- **Citations are enforced in code, not just asked for.** After every call, each cited id is checked against the evidence that exists for that contact. Unknown ids are dropped, and any claim, open question or calendar entry left without a valid source is discarded.
+- **Noisy threads.** Only emails linked to the contact are used; unrelated mailbox traffic (standups, other prospects, alerts, newsletters) never reaches the prompt. Each email is cleaned once at ingestion (quoted Gmail/Outlook history, `[EXTERNAL]`/`CAUTION` banners, common legal footers, mobile signatures cut; known gap: a footer that starts "HIPAA & CONFIDENTIALITY NOTICE" still gets through on 15 of Elena's emails, which costs tokens but not accuracy), and automated mail (auto-replies, calendar notifications, tool alerts) is stored as *filtered* and skipped. In threads where the contact is only CC'd or colleagues talk among themselves, each message is labelled by sender role, so other people's statements are not attributed to the contact.
+- **Who said it.** Senders are labelled relative to the contact (the contact / their colleague / our teammate), so "Rachel said they're a GCP shop" is not recorded as Marcus's view. Claims carry a `basis`, shown as *Marcus said*, *Their team said*, *Our team noted* or *Corrected by our team*.
 - **Unverified speakers.** Transcript labels such as `Marcus`, `Speaker 2` and `MHS-ConfRoom-3B` are tagged as *label matches the contact; unverified* or *unidentified speaker*. The prompt forbids attributing unidentified lines to the contact, and the source viewer shows the same caveat.
 - **Multi-mailbox copies.** One `rfcMessageId` is one email, stored once. Mailbox copies live in `email_mailboxes`, so three copies never count as three confirmations.
 - **Contradictions and time.** Team corrections win. Otherwise the newest evidence is current, with notes ahead of older emails and transcripts: a teammate note outranks what came before it, but a later first-hand statement from the contact outranks an older note (the CISO email beats the interim-InfoSec note). What other people said about the contact never outranks the contact's own words. Superseded facts leave the main sections and are kept in **What has changed** (GCP → Azure, June 2026).
@@ -192,7 +194,7 @@ How the Team view keeps raw text out (`lib/shared.ts`, `restrictedSource` in `li
 1. **Facts, not wording.** The team prompt tells the model to state facts in its own words and never quote a source. Code enforces it before anything is stored: any sentence in the profile, its History diff or its update summary that repeats 10 or more consecutive words of any source of the contact is removed (`stripVerbatim`).
 2. **Restricted citations are metadata only.** `/api/sources` returns the full source only if the reader can open it (`canOpenSource`). For a team-profile citation they can't open it returns kind, date and owner; without the team context it returns 404.
 3. **Queue labels without subjects.** The team profile's update queue records only what kind of thing arrived ("New email", "A teammate edited a note"), never a sender or subject, so History can't leak them either.
-4. **Same pipeline.** The team profile is the pseudo-viewer `team` (not a user id, so no session can be it) in the same tables, locks, queue and validation as every personal profile. Every incoming item also queues an update for it; corrections stay on your own profile.
+4. **Same pipeline.** The team profile is the pseudo-viewer `team` (not a user id, so no session can be it) in the same tables, locks, queue and validation as every personal profile. Every incoming item also queues an update for it, notes and corrections included. A correction made with the pencil names a claim of its author's own profile; claims are numbered per profile, so the team update gets the correction without that number and changes only what it clearly contradicts.
 
 ![Team view: Dev opens a claim citing one of his own emails and one locked email from Priya and Maya's mailboxes](docs/images/team-view.jpg)
 
@@ -200,7 +202,7 @@ Trade-off, stated plainly: the Team view protects raw text, not facts. If only P
 
 ### My view: one profile per teammate
 
-Every teammate gets their own profile of each contact, generated only from what they can see: nine profiles in the demo (3 teammates x 3 contacts). Citations are always openable, because they can only point to a source the reader has access to. I first built the shared profile with *claims* masked and dropped that approach: a masked claim still leaks the fact, and a model that read every mailbox blends private details into ordinary sentences.
+Every teammate gets their own profile of each contact, generated only from what they can see: nine profiles in the demo (3 teammates x 3 contacts). Citations are always openable, because they can only point to a source the reader has access to. This is the default because a shared profile, even with claims masked, still shares facts: a model that read every mailbox blends private details into ordinary sentences.
 
 - **Visibility rules** live in one module, `lib/visibility.ts`:
   - Email: the teammate has a mailbox copy of that message (`email_mailboxes`) and it is linked to the contact. Checked per message, never per thread.
@@ -209,18 +211,18 @@ Every teammate gets their own profile of each contact, generated only from what 
 - **One gate.** `getVisibleContext(viewerId, contactId)` returns the only emails, transcripts and notes the model may see. `buildEvidence` and `validRefs` call it, so the full build, incremental updates, rebuilds, citation checks and the source viewer all filter *before* a prompt exists.
 - **Storage per pair.** `viewer_profiles`, `viewer_profile_versions` and `viewer_changes` are keyed by (contact, viewer). An incremental update patches that teammate's own previous profile with their own new evidence.
 - **Provenance.** After generation every claim, event and summary citation is re-validated against the teammate's visible set; anything without a visible source is dropped before it is stored.
-- **Per-viewer surfaces.** Summary, update banner, History, calendar and the Incoming list are all read from the teammate's own data. There is no masking and no "private" placeholder: a profile never contains anything its reader can't see.
-- **Fan-out.** A new email queues work only for teammates who have it in their mailbox, a transcript only for attendees, a note only per `canViewInsight`. Other profiles are not touched. Deleting a note purges it and re-checks only the profiles that used it.
+- **Per-viewer surfaces.** Summary, update banner, History, calendar and the Incoming list are all read from the teammate's own data. In this view there is no masking and no "private" placeholder: a profile never contains anything its reader can't see.
+- **Fan-out.** A new email queues work only for teammates who have it in their mailbox, a transcript only for attendees, a note only per `canViewInsight`. Other personal profiles are not touched; the contact's team profile is updated too. Deleting a note purges it and re-checks only the profiles that used it.
 - **Empty state.** With no shared activity (Maya and Jordan) the profile is "No shared activity yet", with no model call and no History.
 - **Cache.** Each profile stores a hash of its visible source ids and versions; it is regenerated only when that hash changes.
 
 **Tests** (`scripts/qa-isolation.mjs`). Start `npm run dev` in one terminal, then run these in another; each resets the local database first:
 
 - `npm test` (same as `node scripts/qa-isolation.mjs --stub`): the isolation suite with a stub model, described below. No API key or quota needed.
-- `npm run test:real` (`node scripts/qa-isolation.mjs`): resets, builds all nine profiles with the real model, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
+- `npm run test:real` (`node scripts/qa-isolation.mjs`): resets, builds every profile with the real model, applies the seven live events and fails loudly on any violation: provenance, visible email counts, must-not and must-have strings, live-event fan-out, stale or duplicate claims.
 - The stub model runs the same isolation checks with a model that echoes everything it is given and deliberately cites other teammates' sources, so a leak or a missing provenance check cannot hide. No model quota needed.
 - `npm run test:order` (`--g1 --stub`): rebuilds Elena in both orders and concurrently, checking nobody's output cites a source they can't see.
-- The Team view is checked in `npm test` too, for every teammate and contact, before and after the live events: every citation the reader can't open is marked restricted, opening it returns metadata only (and 404 without the team context), and no text in the team profile repeats 10+ words of any source. The stub model echoes source text on purpose, so the wording guard is exercised. `node scripts/qa-isolation.mjs --team` runs the same checks on the current data (for example after a real-model build).
+- The Team view is checked in `npm test` too, for every teammate and contact, before and after the live events: every citation the reader can't open is marked restricted, opening it returns metadata only (and 404 without the team context), and no text in the team profile repeats 10+ words of any source. The stub model echoes source text on purpose, so the wording guard is exercised. It also checks that a correction reaches the team profile without its author's claim number. `node scripts/qa-isolation.mjs --team` runs the same checks on the current data (for example after a real-model build).
 
 ### Shared fact cache (experimental, off by default)
 

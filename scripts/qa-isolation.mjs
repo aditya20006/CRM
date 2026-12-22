@@ -83,6 +83,7 @@ async function session(uid) {
 
 async function waitIdle(sessions, label) {
   const started = Date.now();
+  let logAt = 0;
   for (;;) {
     const states = await Promise.all(Object.entries(sessions).map(async ([vn, get]) => [vn, (await get("/api/bootstrap")).contacts]));
     const busy = states.flatMap(([vn, cs]) => cs.filter((c) => !c.built || c.locked || c.queued > 0).map((c) => `${vn}/${c.id.slice(8)}`));
@@ -90,8 +91,12 @@ async function waitIdle(sessions, label) {
     if (errors.length) throw new Error(`Build failed: ${errors.join("; ")}`);
     if (!busy.length) return;
     if (Date.now() - started > 45 * 60_000) throw new Error(`Timed out waiting for ${busy.join(", ")}`);
-    process.stdout.write(`  ${label}: waiting for ${busy.join(", ")} (${Math.round((Date.now() - started) / 1000)}s)\n`);
-    await sleep(10_000);
+    const secs = Math.round((Date.now() - started) / 1000);
+    if (secs >= logAt) {
+      process.stdout.write(`  ${label}: waiting for ${busy.join(", ")} (${secs}s)\n`);
+      logAt = secs + 10;
+    }
+    await sleep(1000);
   }
 }
 
@@ -393,7 +398,7 @@ const RESTRICTED_LABEL = /^(Email in .+ mailbox|Meeting attended by .+|(Note|Cor
  * a citation the reader can't open is marked restricted and resolves to metadata only (kind, date, owner),
  * and no text anywhere in the profile repeats 10+ words of any source.
  */
-async function teamCheck(phase, sessions, vis) {
+async function waitTeam(sessions, phase) {
   for (const [cn, cid] of Object.entries(CONTACTS)) {
     const started = Date.now();
     for (;;) {
@@ -402,9 +407,13 @@ async function teamCheck(phase, sessions, vis) {
       if (s.profile && !s.status.working && !s.status.pending) break;
       if (Date.now() - started > 30 * 60_000) throw new Error(`Timed out waiting for the team profile of ${cn}`);
       process.stdout.write(`  ${phase}: waiting for team/${cn} (${Math.round((Date.now() - started) / 1000)}s)\n`);
-      await sleep(5000);
+      await sleep(1000);
     }
   }
+}
+
+async function teamCheck(phase, sessions, vis) {
+  await waitTeam(sessions, phase);
   let restrictedSeen = 0;
   for (const [vn, get] of Object.entries(sessions))
     for (const [cn, cid] of Object.entries(CONTACTS)) {
@@ -442,6 +451,48 @@ async function teamCheck(phase, sessions, vis) {
       check(phase, pair, `opening a restricted citation returns metadata only (${hidden.length} checked)`, !leaks.length, leaks.slice(0, 3).join(" | "));
     }
   check(phase, "all", "the team view cites sources some readers can't open (the case under test)", restrictedSeen > 0, `${restrictedSeen} restricted citations`);
+}
+
+/**
+ * A correction made with the pencil names a claim id of its author's own profile. The team profile numbers its
+ * claims separately, so that id must reach the author's prompt but never the team's, in a patch or a full build.
+ */
+async function correctionTest(sessions, stub) {
+  const S = "correction-target";
+  const maya = sessions.maya;
+  const url = `/api/contacts/${CONTACTS.marcus}`;
+  const text = "QA correction: the preferred meeting day is Thursday.";
+  const TARGET = /is a correction of claim \[|about profile claim \[/;
+  const ids = (s) => Object.values(s.profile.sections).flat().map((c) => c.id);
+  const [own, team] = await Promise.all([maya(url), maya(`${url}?view=team`)]);
+  const id = ids(own).find((x) => ids(team).includes(x));
+  check(S, "maya->marcus", "both profiles have a claim with the same id (the case under test)", id, "no shared claim id");
+  const prompts = async (viewer, purpose) => {
+    for (let t = 0; t < 60; t++) {
+      const caps = (await maya("/api/debug/llm-stub")).captures;
+      const hit = caps.filter((c) => c.viewerId === viewer && c.contactId === CONTACTS.marcus && c.purpose === purpose && c.user.includes(text));
+      if (hit.length) return hit;
+      await sleep(1000);
+    }
+    return [];
+  };
+  await stub(true); // clears the captures
+  const note = await maya(`${url}/notes`, { method: "POST", body: JSON.stringify({ kind: "FEEDBACK", text, targetClaimId: id }) });
+  try {
+    const [mine, teams] = await Promise.all([prompts(VIEWERS.maya, "patch"), prompts("team", "patch")]);
+    check(S, "maya->marcus", "the author's own update names the corrected claim", mine.some((c) => c.user.includes(`is a correction of claim [${id}]`)), `${mine.length} call(s)`);
+    check(S, "all", "the team update gets the correction without a claim id", teams.length > 0 && !teams.some((c) => TARGET.test(c.user)), `${teams.length} call(s)`);
+    await waitTeam(sessions, S);
+    await maya(`${url}/actions`, { method: "POST", body: JSON.stringify({ action: "rebuild", view: "team" }) });
+    const built = await prompts("team", "assemble");
+    check(S, "all", "a full team build gets the correction without a claim id", built.length > 0 && !built.some((c) => TARGET.test(c.user)), `${built.length} call(s)`);
+  } finally {
+    await waitTeam(sessions, S);
+    await maya(`/api/notes/${note.id}`, { method: "DELETE" });
+    await sleep(1000);
+    await waitIdle(sessions, S);
+    await waitTeam(sessions, S);
+  }
 }
 
 /** Who can see each source, per contact, from the dataset rules: source id -> sorted viewer ids. */
@@ -581,6 +632,7 @@ async function stubTest(sessions) {
     if (facts) await checkShared("stub:live", caps1, new Set(seed.simulatedLiveEvents.map((e) => e.eventId)), call);
     await runPhase("stub-live", sessions, { content: false });
     await teamCheck("team-live", sessions, live);
+    if (!facts) await correctionTest(sessions, stub);
     if (facts) await poisonTest(sessions);
   } finally {
     await stub(false);
@@ -600,7 +652,11 @@ async function g1Test(sessions) {
   try {
     await g1Run(sessions);
   } finally {
-    if (G1_STUB) await sessions.priya("/api/debug/llm-stub", { method: "POST", body: JSON.stringify({ on: false }) });
+    if (G1_STUB) {
+      // Rebuilds also queue the team profile: let it finish before the real model is back.
+      await waitTeam(sessions, "g1");
+      await sessions.priya("/api/debug/llm-stub", { method: "POST", body: JSON.stringify({ on: false }) });
+    }
   }
 }
 
@@ -611,11 +667,11 @@ async function g1Run(sessions) {
   const version = async (vn) => (await sessions[vn]("/api/bootstrap")).contacts.find((c) => c.id === CONTACTS.elena);
   const rebuild = (vn) => sessions[vn](`/api/contacts/${CONTACTS.elena}/actions`, { method: "POST", body: JSON.stringify({ action: "rebuild" }) });
   async function waitRebuilt(vn, before) {
-    for (let t = 0; t < 90; t++) {
+    for (let t = 0; t < 450; t++) {
       const c = await version(vn);
       if (c.last_error) throw new Error(`${vn}/elena: ${c.last_error}`);
       if (c.version > before && !c.locked && c.queued === 0) return c.version;
-      await sleep(5000);
+      await sleep(1000);
     }
     throw new Error(`${vn}/elena rebuild timed out`);
   }

@@ -475,7 +475,7 @@ interface SectionProps {
   pendingClaims: Record<string, number>;
   onCorrected: (id: string) => void;
   contactId: string;
-  /** Team view: no corrections from here (a correction is a private note on your own profile). */
+  /** Team view: no corrections from here (a correction targets a claim of your own profile). */
   readOnly?: boolean;
 }
 

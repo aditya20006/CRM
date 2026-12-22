@@ -102,7 +102,8 @@ export async function buildEvidence(contact: Contact, viewerId: string, filter?:
       transcriptIds: narrow(visible.transcriptIds, filter?.transcriptIds),
       insightIds: narrow(visible.insightIds, filter?.insightIds),
     },
-    { showEdits: Boolean(filter) },
+    // Claim ids are per profile: a correction's target means nothing in the shared team profile.
+    { showEdits: Boolean(filter), showTargets: viewerId !== TEAM },
   );
   return { visible, ...pack };
 }
@@ -114,7 +115,7 @@ export async function buildEvidence(contact: Contact, viewerId: string, filter?:
 export async function renderEvidence(
   contact: Contact,
   ids: { emailIds: string[]; transcriptIds: string[]; insightIds: string[] },
-  opts: { showEdits?: boolean } = {},
+  opts: { showEdits?: boolean; showTargets?: boolean } = {},
 ): Promise<Omit<EvidencePack, "visible">> {
   const { emailIds, transcriptIds, insightIds } = ids;
   const filter = opts.showEdits;
@@ -212,7 +213,7 @@ export async function renderEvidence(
         n.previous_text && filter
           ? `\n  (This note was EDITED on ${day(n.updated_at)}. The previous text is no longer valid: "${n.previous_text}")`
           : "";
-      const target = n.target_claim_id ? ` about profile claim [${n.target_claim_id}]` : "";
+      const target = opts.showTargets && n.target_claim_id ? ` about profile claim [${n.target_claim_id}]` : "";
       parts.push(`[${n.id}] ${day(n.updated_at || n.created_at)} ${kind} by ${n.author_name}${target}: ${n.text}${edited}`);
     }
   }

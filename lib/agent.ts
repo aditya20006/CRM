@@ -510,7 +510,12 @@ async function incrementalUpdate(contact: Contact, pair: Pair, token: string, ro
             `Note ${ch.ref_id} was edited. Claims that cited it: ${citing.map((c) => `[${c.id}]`).join(", ")}. Re-check them against the new text.`,
           );
       }
-      if (n.target_claim_id) {
+      if (n.target_claim_id && pair.viewerId === TEAM) {
+        // The claim id belongs to the author's own profile; here the same id is a different claim.
+        notes.push(
+          `${ch.ref_id} corrects a statement in its author's own profile, not a numbered claim here. Update or remove only the claims below that it clearly contradicts; if none, leave the existing claims as they are.`,
+        );
+      } else if (n.target_claim_id) {
         const hit = findClaim(profile, n.target_claim_id);
         if (hit)
           notes.push(

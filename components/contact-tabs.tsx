@@ -303,7 +303,8 @@ export function NotesTab({
         </div>
       </div>
       <p className="mt-2 px-1 text-[13px] text-subtle">
-        Notes are private to you. They update only your own profile of this contact.
+        Only you can read your notes. They update your own profile of this contact, and the shared Team view may state
+        facts from them in its own words, citing you.
       </p>
 
       <div className="mt-6">
